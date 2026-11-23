@@ -278,6 +278,11 @@ class ActionDesk:
         running = version + 1
         try:
             receipt = await self._run(action, version)
+        except asyncio.CancelledError:
+            receipt = self._receipt(action, version, "unknown", executed=None,
+                                    summary="确认请求已中断，无法确认操作是否生效。请核对 Incident 和操作回执。")
+            self._finish(action, "executing", running, receipt)
+            raise
         except Exception as e:  # noqa: BLE001 - whatever happened, the card must not stay executing
             log.exception("chat: action %s failed unexpectedly", action_id)
             receipt = self._receipt(action, version, "unknown", executed=None,

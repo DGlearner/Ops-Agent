@@ -53,6 +53,25 @@ ACK = {"kind": "transition_incident", "incident": "I1", "params": {"to_status": 
        "evidence": ["A1", "E1"], "reason": "MySQL 停机，已在处理"}
 
 
+async def test_cancelled_confirmation_closes_card_as_unknown(store, core, session, monkeypatch):
+    d = desk(store, core)
+    card = await d.propose(session, "m1", refs_for(store, session), ACK)
+    started = asyncio.Event()
+
+    async def interrupted(*_):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(d, "_run", interrupted)
+    task = asyncio.create_task(d.confirm(session, card["action_id"], 1))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    receipt = await d.confirm(session, card["action_id"], 1)
+    assert receipt["status"] == "unknown" and receipt["receipt"]["executed"] is None
+
+
 async def test_a_confirmed_action_runs_once_and_its_receipt_says_what_core_service_did(store, core, session):
     d = desk(store, core)
     card = await d.propose(session, "m1", refs_for(store, session), ACK)
