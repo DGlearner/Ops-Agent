@@ -171,6 +171,22 @@ class ChatStore:
                                     (session_id, after_seq)).fetchall()
         return [_message(r) for r in rows]
 
+    def summary_batch(self, session_id: str, after_seq: int, keep: int, limit: int) -> list[dict]:
+        with self._lock:
+            cutoff = None
+            if keep:
+                row = self._db.execute(
+                    "SELECT seq FROM message WHERE session_id = ? AND seq > ? ORDER BY seq DESC LIMIT 1 OFFSET ?",
+                    (session_id, after_seq, keep - 1)).fetchone()
+                if row is None:
+                    return []
+                cutoff = row["seq"]
+            rows = self._db.execute(
+                "SELECT seq, role, substr(content, 1, 800) AS content FROM message "
+                "WHERE session_id = ? AND seq > ? AND (? IS NULL OR seq < ?) ORDER BY seq LIMIT ?",
+                (session_id, after_seq, cutoff, cutoff, limit)).fetchall()
+        return [dict(row) for row in rows]
+
     def recent_context(self, session_id: str, limit: int) -> list[dict]:
         if limit <= 0:
             return []
@@ -371,6 +387,8 @@ class ChatStore:
 class Memory:
     """What the model is given of a session before a new question."""
 
+    SUMMARY_BATCH_SIZE = 24
+
     def __init__(self, store: ChatStore, turns: int = 3, summarize_after: int = 4):
         self._store = store
         self.turns = turns
@@ -384,8 +402,8 @@ class Memory:
 
     def due_for_summary(self, session: dict) -> list[dict]:
         """The messages to fold into the summary now, or nothing yet."""
-        messages = self._store.messages(session["session_id"], session.get("summarized_through", 0))
-        older = messages[:-2 * self.turns] if self.turns else messages
+        older = self._store.summary_batch(session["session_id"], session.get("summarized_through", 0),
+                                          2 * self.turns, self.SUMMARY_BATCH_SIZE)
         return older if len(older) >= 2 * self._summarize_after else []
 
 

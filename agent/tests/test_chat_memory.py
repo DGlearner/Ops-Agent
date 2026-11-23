@@ -9,6 +9,23 @@ from ops_agent.chat.agent import ChatAgent
 from ops_agent.chat.memory import ChatStore, Memory
 
 
+def test_summary_backlog_is_bounded_and_resumes_from_saved_sequence(store):
+    session = store.create_session()
+    sid = session["session_id"]
+    for i in range(50):
+        store.add_message(sid, "user", f"{i:02d}" + "x" * 1500, trace={"unused": "data"})
+    memory = Memory(store)
+    first = memory.due_for_summary(session)
+    assert [row["seq"] for row in first] == list(range(1, 25))
+    assert all(len(row["content"]) == 800 and "trace" not in row for row in first)
+    assert memory.due_for_summary(store.session(sid)) == first
+    assert store.save_summary(sid, "first batch", through=24, expected_through=0)
+    second = memory.due_for_summary(store.session(sid))
+    assert [row["seq"] for row in second] == list(range(25, 45))
+    assert store.save_summary(sid, "second batch", through=44, expected_through=24)
+    assert memory.due_for_summary(store.session(sid)) == []
+
+
 def test_long_session_recall_reads_only_the_recent_prompt_fields(store, monkeypatch):
     session = store.create_session()
     session_id = session["session_id"]
