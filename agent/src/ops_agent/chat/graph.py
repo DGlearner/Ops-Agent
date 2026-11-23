@@ -40,7 +40,7 @@ import re
 
 from ..baseline import rule_attribution
 from ..core_api import CoreApi, CoreApiError, parse_time
-from . import clarify, prompts
+from . import clarify, facts, prompts
 from . import gaps as gap_rules
 from . import runbooks
 from .casework import CaseDesk, CaseError
@@ -50,7 +50,7 @@ from . import actions as action_cards
 from . import knowledge as knowledge_cards
 from .evidence import citations
 from .llm import StreamingModel
-from .router import OPS_ROUTES, Decision, Router
+from .router import OPS_ROUTES, Decision, Entities, Router
 from .tools import MAX_ALERTS, ChatTools, ToolResult, _involved
 from .usage import STEP, Ledger
 from . import diagnostics
@@ -134,6 +134,7 @@ class Run:
 
 class ChatState(TypedDict, total=False):
     decision: Decision
+    fact_query: facts.FactQuery
     incidents: list[dict]
     scope: dict
     pack: dict
@@ -186,6 +187,13 @@ def say(runtime: Runtime[Run], text: str) -> None:
 
 async def route(state: ChatState, runtime: Runtime[Run]) -> dict:
     run = runtime.context
+    if query := facts.match(run.question):
+        decision = Decision("ops_query", "rule", "按告警记录回答",
+                            Entities(services=(query.service,) if query.service else (),
+                                     minutes=query.hours * 60 or None,
+                                     incident_ids=(query.incident_id,) if query.incident_id else ()))
+        emit(runtime, "route", decision.as_dict())
+        return {"decision": decision, "fact_query": query}
     decision = await run.router.decide(run.question, now=run.now, catalog=run.catalog, focus=run.memory["focus"],
                                        history=run.memory["history"])
     emit(runtime, "route", decision.as_dict())
@@ -193,8 +201,18 @@ async def route(state: ChatState, runtime: Runtime[Run]) -> dict:
 
 
 def after_route(state: ChatState) -> str:
+    if state.get("fact_query"):
+        return "alert_facts"
     r = state["decision"].route
     return "locate" if r in OPS_ROUTES else "knowledge" if r == "ops_knowledge" else "smalltalk"
+
+
+async def alert_facts(state: ChatState, runtime: Runtime[Run]) -> dict:
+    async with step(runtime, "fetch", "查询告警记录") as current:
+        text, incidents = await facts.answer(state["fact_query"], runtime.context.tools)
+        current.result = "已读取告警记录"
+    say(runtime, text)
+    return {"answer": text, "incidents": incidents, "tool_calls": 0, "degraded": False}
 
 
 async def smalltalk(state: ChatState, runtime: Runtime[Run]) -> dict:
@@ -626,11 +644,12 @@ def _tool_error(message: str) -> ToolResult:
 def build_graph():
     graph = StateGraph(ChatState, context_schema=Run)
     for name, node in (("route", route), ("smalltalk", smalltalk), ("knowledge", knowledge), ("locate", locate),
-                       ("gather", gather), ("reason", reason), ("verify", verify)):
+                       ("gather", gather), ("reason", reason), ("verify", verify), ("alert_facts", alert_facts)):
         graph.add_node(name, node)
     # Going on from a pause point the route is already decided.
     graph.add_conditional_edges(START, lambda s: "locate" if s.get("decision") else "route", ["route", "locate"])
-    graph.add_conditional_edges("route", after_route, ["smalltalk", "knowledge", "locate"])
+    graph.add_conditional_edges("route", after_route, ["smalltalk", "knowledge", "locate", "alert_facts"])
+    graph.add_edge("alert_facts", "verify")
     graph.add_conditional_edges("locate", after_locate, ["gather", END])
     graph.add_edge("gather", "reason")
     graph.add_edge("reason", "verify")

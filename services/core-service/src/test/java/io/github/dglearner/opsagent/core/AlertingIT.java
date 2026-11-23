@@ -82,6 +82,30 @@ class AlertingIT extends CoreTestSupport {
     }
 
     @Test
+    void serviceRangesIncludeAlertsBeyondTheFirstPageAndRespectWindowBounds() throws Exception {
+        Instant from = T0.plusSeconds(86400);
+        Instant to = from.plusSeconds(120);
+        Alert early = alert("range-test", "older-service", Severity.MEDIUM, from);
+        Alert excluded = alert("range-test", "excluded-service", Severity.MEDIUM, to);
+        send(early);
+        send(excluded);
+        for (int i = 1; i <= 55; i++) {
+            send(alert("range-test", "busy-service", Severity.MEDIUM, from.plusSeconds(i)));
+        }
+        Awaitility.await().atMost(Duration.ofSeconds(30)).until(() -> jdbc.sql(
+                "SELECT count(*) FROM alerts WHERE rule_id = 'range-test' AND created_at BETWEEN ? AND ?")
+                .param(from.atOffset(java.time.ZoneOffset.UTC)).param(to.atOffset(java.time.ZoneOffset.UTC))
+                .query(Long.class).single() == 57);
+
+        JsonNode rows = getJson("/api/v1/alerts/service-ranges?from=" + from + "&to=" + to);
+        assertThat(rows.size()).isEqualTo(2);
+        assertThat(rows.path(0).path("service").asString()).isEqualTo("busy-service");
+        assertThat(rows.path(0).path("last_at").asString()).isEqualTo(from.plusSeconds(55).toString());
+        assertThat(rows.path(1).path("service").asString()).isEqualTo("older-service");
+        assertThat(rows.path(1).path("first_alert_id").asString()).isEqualTo(early.alertId().toString());
+    }
+
+    @Test
     void anUnreadableMessageGoesToTheDeadLetterTopicAndTheNextOneIsStored() throws Exception {
         PRODUCER.send(new ProducerRecord<>(Topics.ALERTS, "order-service", "{not an alert")).get();
         Alert after = alert("shop-unhandled-errors", "order-service", Severity.HIGH, T0.plusSeconds(600));

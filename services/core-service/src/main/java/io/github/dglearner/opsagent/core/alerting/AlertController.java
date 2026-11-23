@@ -2,7 +2,9 @@ package io.github.dglearner.opsagent.core.alerting;
 
 import io.github.dglearner.opsagent.contracts.Severity;
 import io.github.dglearner.opsagent.core.shared.ApiProblem;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
@@ -36,6 +38,14 @@ class AlertController {
                     "limit must be between 1 and " + MAX_LIMIT);
         }
         return alerts.list(new AlertFilter(severity(severity), service, ruleId, from, to), limit, cursor);
+    }
+
+    @GetMapping("/service-ranges")
+    List<Alerts.ServiceRange> serviceRanges(@RequestParam Instant from, @RequestParam Instant to) {
+        if (!from.isBefore(to) || Duration.between(from, to).compareTo(Duration.ofHours(24)) > 0) {
+            throw new ApiProblem(HttpStatus.BAD_REQUEST, "VALIDATION_FAILED", "Require from < to and a window up to 24 hours");
+        }
+        return alerts.serviceRanges(from, to);
     }
 
     @GetMapping("/{alertId}")

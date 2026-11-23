@@ -87,6 +87,16 @@ class SnapshotCore:
                     and (not q.get("service") or q["service"] in i.get("services", []))]
             rows = [i for i in rows if not q.get("cursor") or i["incident_id"] < q["cursor"]]
             return httpx.Response(200, json={"items": sorted(rows, key=lambda i: i["incident_id"], reverse=True)[:limit]})
+        if p == "/api/v1/alerts/service-ranges":
+            ranges = {}
+            alerts = (a for items in d["alerts"].values() for a in items if within(a["created_at"]))
+            for alert in sorted(alerts, key=lambda a: (parse_time(a["created_at"]), a["alert_id"])):
+                dependency = (alert.get("group_values") or {}).get("fields.dependency")
+                for service in {alert.get("service"), dependency} - {None, "", "unknown"}:
+                    row = ranges.setdefault(service, {"service": service, "first_at": alert["created_at"],
+                                                       "first_alert_id": alert["alert_id"]})
+                    row.update(last_at=alert["created_at"], last_alert_id=alert["alert_id"])
+            return httpx.Response(200, json=[ranges[key] for key in sorted(ranges)])
         if p == "/api/v1/alerts":
             rows = [a for items in d["alerts"].values() for a in items if within(a["created_at"])
                     and (not q.get("service") or a["service"] == q["service"])

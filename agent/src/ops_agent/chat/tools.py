@@ -78,6 +78,18 @@ class ChatTools:
                                          limit=limit)
         return [self._alert(a, None, samples=0) for a in alerts]
 
+    async def alert_service_ranges(self, hours: int) -> list[dict]:
+        end = self.now.astimezone(timezone.utc)
+        return await asyncio.to_thread(self._core.alert_service_ranges, start=end - timedelta(hours=hours), end=end)
+
+    async def incident_alert_facts(self, incident_id: str, *, service: str | None = None,
+                                   rule_id: str | None = None) -> list[dict]:
+        alerts = await asyncio.to_thread(self._core.incident_alerts, incident_id)
+        matches = [a for a in alerts if (service is None or a.get("service") == service)
+                   and (rule_id is None or a["rule_id"] == rule_id)]
+        matches.sort(key=lambda a: (parse_time(a["created_at"]), a["alert_id"]))
+        return [self._alert(a, incident_id, samples=MAX_SAMPLES if rule_id else 0) for a in matches]
+
     async def detail(self, incident: dict, max_alerts: int = MAX_ALERTS) -> dict:
         """An incident with its alerts and samples, what the correlation rules point at, and the background
         analysis if the agent has made one."""

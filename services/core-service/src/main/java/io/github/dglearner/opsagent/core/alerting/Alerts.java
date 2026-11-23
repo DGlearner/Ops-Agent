@@ -20,6 +20,7 @@ import java.util.Optional;
 import java.util.UUID;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.core.type.TypeReference;
@@ -37,10 +38,12 @@ public class Alerts {
 
     private final AlertMapper mapper;
     private final ApplicationEventPublisher events;
+    private final JdbcClient jdbc;
 
-    Alerts(AlertMapper mapper, ApplicationEventPublisher events) {
+    Alerts(AlertMapper mapper, ApplicationEventPublisher events, JdbcClient jdbc) {
         this.mapper = mapper;
         this.events = events;
+        this.jdbc = jdbc;
     }
 
     /**
@@ -94,6 +97,40 @@ public class Alerts {
         List<AlertRecord> page = more ? rows.subList(0, limit) : rows;
         String next = more ? Cursor.of(page.getLast()).encode() : null;
         return new AlertPage(page.stream().map(Alerts::view).toList(), next);
+    }
+
+    record ServiceRange(String service, Instant firstAt, UUID firstAlertId, Instant lastAt, UUID lastAlertId) {
+    }
+
+    /** One range per reporting service or named dependency, over the complete requested window. */
+    List<ServiceRange> serviceRanges(Instant from, Instant to) {
+        return jdbc.sql("""
+                WITH affected AS (
+                    SELECT DISTINCT a.id, a.created_at, involved.service
+                    FROM alerts a
+                    CROSS JOIN LATERAL (VALUES (a.service), (a.group_values ->> 'fields.dependency')) involved(service)
+                    WHERE a.created_at >= :start_at AND a.created_at < :end_at
+                      AND involved.service IS NOT NULL AND involved.service NOT IN ('', 'unknown')
+                ),
+                first_alert AS (
+                    SELECT DISTINCT ON (service) service, created_at, id
+                    FROM affected ORDER BY service, created_at, id
+                ),
+                last_alert AS (
+                    SELECT DISTINCT ON (service) service, created_at, id
+                    FROM affected ORDER BY service, created_at DESC, id DESC
+                )
+                SELECT f.service, f.created_at AS first_at, f.id AS first_id,
+                       l.created_at AS last_at, l.id AS last_id
+                FROM first_alert f JOIN last_alert l USING (service)
+                ORDER BY f.service
+                """).param("start_at", utc(from)).param("end_at", utc(to))
+                .query((row, index) -> new ServiceRange(row.getString("service"),
+                        row.getObject("first_at", OffsetDateTime.class).toInstant(),
+                        row.getObject("first_id", UUID.class),
+                        row.getObject("last_at", OffsetDateTime.class).toInstant(),
+                        row.getObject("last_id", UUID.class)))
+                .list();
     }
 
     private static AlertRecord record(Alert alert) {
