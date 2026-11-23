@@ -8,10 +8,13 @@ import time
 from datetime import datetime, timezone
 from typing import Protocol
 
+from confluent_kafka import KafkaError, KafkaException
+
 from .contracts import (AGENT_RESULTS, AGENT_TASKS_DLT, AGENT_TASKS_HIGH, AgentResult, AgentTask, ContractError,
                         Schemas)
 
 log = logging.getLogger(__name__)
+RETRY_DELAYS = (0.25, 1.0)
 
 
 class Analyst(Protocol):
@@ -76,20 +79,53 @@ class Worker:
                     answer = self.handle(message.value())
                 except ContractError as e:
                     log.warning("not a task, sent to %s: %s", AGENT_TASKS_DLT, e)
-                    self._send(AGENT_TASKS_DLT, message.key(), message.value(), {"error": str(e)[:500]})
+                    if not self._retry(stop, "publish dead letter", lambda: self._send(
+                            AGENT_TASKS_DLT, message.key(), message.value(), {"error": str(e)[:500]})):
+                        break
                 else:
                     if answer is not None:
                         task, result = answer
-                        self._send(AGENT_RESULTS, str(task.task_id).encode(), result.encode())
+                        if not self._retry(stop, "publish analysis", lambda: self._send(
+                                AGENT_RESULTS, str(task.task_id).encode(), result.encode())):
+                            break
                         log.info("task %s answered", task.task_id)
-                self._consumer.commit(message=message, asynchronous=False)
+                if not self._retry(stop, "commit offset", lambda: self._commit(message)):
+                    break
         finally:
             self._consumer.close()
+
+    def _commit(self, message) -> None:
+        for partition in self._consumer.commit(message=message, asynchronous=False) or []:
+            if partition.error is not None:
+                raise KafkaException(partition.error)
+
+    @staticmethod
+    def _retry(stop: threading.Event, operation: str, call) -> bool:
+        for delay in (*RETRY_DELAYS, None):
+            if stop.is_set():
+                return False
+            try:
+                call()
+                return True
+            except (BufferError, KafkaException) as e:
+                error = e.args[0] if isinstance(e, KafkaException) and e.args else None
+                transient = isinstance(e, BufferError) or (isinstance(error, KafkaError) and (
+                    error.retriable() or error.code() in (KafkaError._TIMED_OUT, KafkaError._TRANSPORT)))
+                if not transient or delay is None:
+                    raise
+                log.warning("Kafka %s failed, retrying in %ss: %s", operation, delay, e)
+                if stop.wait(delay):
+                    return False
 
     def _send(self, topic: str, key: bytes | None, value: bytes | None, headers: dict | None = None) -> None:
         errors = []
         self._producer.produce(topic, key=key, value=value, headers=headers,
                                on_delivery=lambda err, msg: errors.append(err) if err else None)
-        if self._producer.flush(30) > 0 or errors:
-            # Not committing the task: it is analysed again after a restart.
-            raise RuntimeError(f"cannot deliver to {topic}: {errors or 'timed out'}")
+        # Drain the same queued record again after an uncertain flush. Do not enqueue a duplicate just
+        # because the callback has not arrived yet.
+        for _ in range(1 + len(RETRY_DELAYS)):
+            if not self._producer.flush(10):
+                if errors:
+                    raise KafkaException(errors[0])
+                return
+        raise RuntimeError(f"cannot confirm delivery to {topic}: timed out")

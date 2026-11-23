@@ -94,11 +94,14 @@ class Analyst:
         corrections = 0
         evidence_checked = False
         for _ in range(self._max_tool_calls + 2 * MAX_CORRECTIONS + 2):
-            if deadline is not None and datetime.now(timezone.utc) >= deadline:
+            remaining = (deadline - datetime.now(timezone.utc)).total_seconds() if deadline is not None else None
+            if remaining is not None and remaining <= 0:
                 raise AnalysisFailed("到了截止时间，分析没有完成", calls)
             exhausted = calls >= self._max_tool_calls
             reply = self._model.complete(messages, [SUBMIT_TOOL] if exhausted else tools.specs() + [SUBMIT_TOOL],
-                                         force_tool=SUBMIT if exhausted else None)
+                                         force_tool=SUBMIT if exhausted else None, timeout_s=remaining)
+            if deadline is not None and datetime.now(timezone.utc) >= deadline:
+                raise AnalysisFailed("到了截止时间，分析没有完成", calls)
             messages.append(reply.as_message())
             if not reply.tool_calls:
                 messages.append({"role": "user", "content": prompts.FORCE_SUBMIT if exhausted

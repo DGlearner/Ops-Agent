@@ -125,7 +125,7 @@ class ScriptedModel:
         self.replies = list(replies)
         self.calls: list[dict] = []
 
-    def complete(self, messages, tools, force_tool=None):
+    def complete(self, messages, tools, force_tool=None, *, timeout_s=None):
         self.calls.append({"messages": copy.deepcopy(messages), "tools": [t["function"]["name"] for t in tools],
                            "force_tool": force_tool})
         if not self.replies:

@@ -1,6 +1,8 @@
 import json
 import threading
 from datetime import datetime, timedelta, timezone
+from confluent_kafka import KafkaError, KafkaException
+import pytest
 
 from conftest import A1, INCIDENT_ID, ScriptedModel, mysql_answer
 from ops_agent.analyst import Analyst
@@ -82,6 +84,52 @@ class FakeProducer:
 
     def flush(self, timeout):
         return 0
+
+
+def test_worker_retries_transient_delivery_and_commit_without_republishing_on_commit_failure(
+        core, schemas, monkeypatch):
+    monkeypatch.setattr("ops_agent.worker.RETRY_DELAYS", (0, 0))
+    stop = threading.Event()
+    message = FakeMessage(task_message())
+
+    class FlakyProducer(FakeProducer):
+        def produce(self, topic, key, value, headers, on_delivery):
+            self.sent.append((topic, key, value, headers))
+            on_delivery(KafkaError(KafkaError._TRANSPORT) if len(self.sent) == 1 else None, None)
+
+    class FlakyConsumer(FakeConsumer):
+        attempts = 0
+
+        def commit(self, message, asynchronous):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise KafkaException(KafkaError(KafkaError._TIMED_OUT))
+            super().commit(message, asynchronous)
+
+    producer, consumer = FlakyProducer(), FlakyConsumer(stop, message)
+    model = ScriptedModel(mysql_answer({"kind": "alert", "id": A1}))
+    Worker(Analyst(core, model), schemas, consumer, producer).run(stop)
+    assert len(producer.sent) == 2 and producer.sent[0] == producer.sent[1]
+    assert consumer.attempts == 2 and consumer.committed == [message]
+
+
+def test_worker_leaves_offset_uncommitted_if_delivery_cannot_be_confirmed(core, schemas, monkeypatch):
+    monkeypatch.setattr("ops_agent.worker.RETRY_DELAYS", (0, 0))
+    stop = threading.Event()
+    consumer = FakeConsumer(stop, FakeMessage(task_message()))
+
+    class UnconfirmedProducer(FakeProducer):
+        def produce(self, topic, key, value, headers, on_delivery):
+            self.sent.append((topic, key, value, headers))
+
+        def flush(self, timeout):
+            return 1
+
+    producer = UnconfirmedProducer()
+    model = ScriptedModel(mysql_answer({"kind": "alert", "id": A1}))
+    with pytest.raises(RuntimeError, match="cannot confirm delivery"):
+        Worker(Analyst(core, model), schemas, consumer, producer).run(stop)
+    assert len(producer.sent) == 1 and not consumer.committed and consumer.closed
 
 
 def test_answers_tasks_from_kafka_and_sets_aside_what_is_not_a_task(core, schemas):
