@@ -150,7 +150,9 @@ public class OpsTopology {
                             .withName("read-normalized"));
             builder.addStateStore(Stores.keyValueStoreBuilder(Stores.persistentKeyValueStore(BASELINE_STORE), STRING,
                     BASELINE).withCachingEnabled());
-            baselineInput.process(() -> new BaselineDetector(BASELINE_STORE, baseline, properties.maxSampleEvents(), clock),
+            var late = meters == null ? null : meters.counter("ops.stream.baseline.late");
+            baselineInput.process(() -> new BaselineDetector(BASELINE_STORE, baseline, properties.maxSampleEvents(),
+                            clock, late),
                             Named.as("baseline"), BASELINE_STORE)
                     .to(Topics.ALERTS, Produced.with(STRING, ALERT).withName("write-baseline-alerts"));
         }

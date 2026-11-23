@@ -4,6 +4,7 @@ import io.github.dglearner.opsagent.contracts.Alert;
 import io.github.dglearner.opsagent.contracts.Ids;
 import io.github.dglearner.opsagent.contracts.NormalizedEvent;
 import io.github.dglearner.opsagent.contracts.Severity;
+import io.micrometer.core.instrument.Counter;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -14,6 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 import org.apache.kafka.streams.processor.PunctuationType;
 import org.apache.kafka.streams.processor.api.Processor;
@@ -37,10 +39,7 @@ import org.apache.kafka.streams.state.KeyValueStore;
  * <p>Nothing alerts during a service's first {@code calibration}; what appears then is its normal. A drop in ordinary
  * lines is not looked for: without traffic figures it cannot be told from fewer customers.
  *
- * <p>The input is keyed by service, so a service's lines all come to one task. The store includes the current minute
- * so its counts can be committed with the input offsets. A minute closes when a later line of the
- * service arrives, or by stream-time punctuation for a service that went silent. Times are detection time (the record
- * timestamp), as for the rules.
+ * <p>Open minute buckets are persisted with input offsets and closed in event-time order after the grace period.
  */
 public class BaselineDetector implements Processor<String, NormalizedEvent, String, Alert> {
 
@@ -56,17 +55,20 @@ public class BaselineDetector implements Processor<String, NormalizedEvent, Stri
     private final int maxSamples;
     private final Clock clock;
     private final double alpha;
+    private final Counter lateRecords;
     private final Map<String, Working> models = new HashMap<>();
     private ProcessorContext<String, Alert> context;
     private KeyValueStore<String, ServiceModel> store;
     private boolean pendingRestored;
 
-    public BaselineDetector(String storeName, BaselineProperties properties, int maxSamples, Clock clock) {
+    public BaselineDetector(String storeName, BaselineProperties properties, int maxSamples, Clock clock,
+            Counter lateRecords) {
         this.storeName = storeName;
         this.properties = properties;
         this.maxSamples = maxSamples;
         this.clock = clock;
         this.alpha = 2.0 / (properties.baselineMinutes() + 1);
+        this.lateRecords = lateRecords;
     }
 
     @Override
@@ -84,18 +86,24 @@ public class BaselineDetector implements Processor<String, NormalizedEvent, Stri
         }
         String service = event.serviceOrHost();
         long minute = Math.floorDiv(record.timestamp(), 60_000L);
+        long cutoff = closableMinute(Math.max(context.currentStreamTimeMs(), record.timestamp()));
         Working model = models.computeIfAbsent(service, this::load);
+        if (minute < cutoff || (model.currentMinute >= 0 && minute < model.currentMinute)) {
+            if (lateRecords != null) {
+                lateRecords.increment();
+            }
+            return;
+        }
         if (model.currentMinute < 0) {
             model.firstMinute = minute;
-            model.currentMinute = minute;
-        } else if (minute > model.currentMinute) {
-            closeUntil(service, model, minute);
+            model.currentMinute = cutoff;
+        } else if (cutoff > model.currentMinute) {
+            closeUntil(service, model, cutoff);
         }
+        model.firstMinute = Math.min(model.firstMinute, minute);
         Drain.Template template = model.drain.add(event.message());
         if (template != null) {
-            model.count(template, event, maxSamples);
-            model.stats.computeIfAbsent(template.id(), id -> new Stats(model.currentMinute));
-            model.stats.get(template.id()).raise(event.severity());
+            model.count(minute, template, event, maxSamples);
         }
         store.put(service, model.snapshot());
     }
@@ -108,36 +116,40 @@ public class BaselineDetector implements Processor<String, NormalizedEvent, Stri
             try (var entries = store.all()) {
                 while (entries.hasNext()) {
                     var entry = entries.next();
-                    if (!entry.value.counts().isEmpty()) {
+                    if (!entry.value.counts().isEmpty() || !entry.value.pending().isEmpty()) {
                         models.computeIfAbsent(entry.key, service -> load(service, entry.value));
                     }
                 }
             }
             pendingRestored = true;
         }
-        long closable = Math.floorDiv(streamTime - properties.grace().toMillis(), 60_000L);
+        long closable = closableMinute(streamTime);
         models.forEach((service, model) -> {
             if (model.currentMinute >= 0 && model.currentMinute < closable) {
                 closeUntil(service, model, closable);
+                store.put(service, model.snapshot());
             }
         });
     }
 
+    private long closableMinute(long streamTime) {
+        return Math.floorDiv(streamTime - properties.grace().toMillis(), 60_000L);
+    }
+
     private void closeUntil(String service, Working model, long minute) {
-        if (minute - model.currentMinute > MAX_CLOSED_AT_ONCE) {
-            // Close the counted minute, then let the gap decay the baselines in one step.
-            close(service, model);
-            double decay = Math.pow(1 - alpha, minute - model.currentMinute);
-            model.stats.values().forEach(s -> {
-                s.mean *= decay;
-                s.variance *= decay;
-            });
-            model.currentMinute = minute;
-        }
         while (model.currentMinute < minute) {
-            close(service, model);
+            long next = model.pending.isEmpty() ? minute : Math.min(minute, model.pending.firstKey());
+            if (next - model.currentMinute > MAX_CLOSED_AT_ONCE) {
+                double decay = Math.pow(1 - alpha, next - model.currentMinute);
+                model.stats.values().forEach(s -> {
+                    s.mean *= decay;
+                    s.variance *= decay;
+                });
+                model.currentMinute = next;
+            } else {
+                close(service, model);
+            }
         }
-        store.put(service, model.snapshot());
     }
 
     /**
@@ -148,6 +160,13 @@ public class BaselineDetector implements Processor<String, NormalizedEvent, Stri
      */
     private void close(String service, Working model) {
         long minute = model.currentMinute;
+        Map<String, ServiceModel.Bucket> counts = model.pending.getOrDefault(minute, Map.of());
+        counts.forEach((id, bucket) -> {
+            Stats stats = model.stats.computeIfAbsent(id, ignored -> new Stats(minute));
+            if (bucket.severity() != null) {
+                stats.raise(bucket.severity());
+            }
+        });
         long calibration = properties.calibration().toMinutes();
         boolean calibrating = minute - model.firstMinute < calibration;
         long noveltyMinutes = properties.novelty().toMinutes();
@@ -156,7 +175,7 @@ public class BaselineDetector implements Processor<String, NormalizedEvent, Stri
         for (Map.Entry<String, Stats> entry : model.stats.entrySet()) {
             String id = entry.getKey();
             Stats s = entry.getValue();
-            ServiceModel.Bucket bucket = model.counts.get(id);
+            ServiceModel.Bucket bucket = counts.get(id);
             long count = bucket == null ? 0 : bucket.count();
             // WARN lines are parsed as low, ERROR as medium: both count.
             boolean serious = s.severity.isAtLeast(Severity.LOW);
@@ -206,7 +225,7 @@ public class BaselineDetector implements Processor<String, NormalizedEvent, Stri
         if (!spikes.isEmpty()) {
             emit(service, model, ERROR_SPIKE, spikes, minute, properties.spikeMin());
         }
-        model.counts.clear();
+        model.pending.remove(minute);
         model.currentMinute = minute + 1;
     }
 
@@ -276,7 +295,10 @@ public class BaselineDetector implements Processor<String, NormalizedEvent, Stri
             model.firstMinute = stored.firstMinute();
             model.currentMinute = stored.currentMinute();
             stored.stats().forEach((id, s) -> model.stats.put(id, Stats.of(s)));
-            model.counts.putAll(stored.counts());
+            stored.pending().forEach((minute, buckets) -> model.pending.put(minute, new LinkedHashMap<>(buckets)));
+            if (!stored.counts().isEmpty()) {
+                model.pending.put(stored.currentMinute(), new LinkedHashMap<>(stored.counts()));
+            }
         }
         return model;
     }
@@ -294,7 +316,7 @@ public class BaselineDetector implements Processor<String, NormalizedEvent, Stri
 
         final Drain drain;
         final Map<String, Stats> stats = new LinkedHashMap<>();
-        final Map<String, ServiceModel.Bucket> counts = new HashMap<>();
+        final TreeMap<Long, Map<String, ServiceModel.Bucket>> pending = new TreeMap<>();
         long firstMinute = -1;
         long currentMinute = -1;
 
@@ -302,7 +324,8 @@ public class BaselineDetector implements Processor<String, NormalizedEvent, Stri
             this.drain = drain;
         }
 
-        void count(Drain.Template template, NormalizedEvent e, int maxSamples) {
+        void count(long minute, Drain.Template template, NormalizedEvent e, int maxSamples) {
+            var counts = pending.computeIfAbsent(minute, ignored -> new LinkedHashMap<>());
             ServiceModel.Bucket b = counts.get(template.id());
             List<Alert.Sample> samples = b == null ? new ArrayList<>() : new ArrayList<>(b.samples());
             if (samples.size() < maxSamples) {
@@ -311,8 +334,11 @@ public class BaselineDetector implements Processor<String, NormalizedEvent, Stri
                 samples.add(new Alert.Sample(e.eventId(), e.timestamp(), message, trace == null ? null : trace.toString()));
             }
             counts.put(template.id(), b == null
-                    ? new ServiceModel.Bucket(1, e.host(), e.timestamp(), e.timestamp(), samples)
-                    : new ServiceModel.Bucket(b.count() + 1, b.host(), b.firstAt(), e.timestamp(), samples));
+                    ? new ServiceModel.Bucket(1, e.host(), e.timestamp(), e.timestamp(), samples, e.severity())
+                    : new ServiceModel.Bucket(b.count() + 1, b.host(),
+                            e.timestamp().isBefore(b.firstAt()) ? e.timestamp() : b.firstAt(),
+                            e.timestamp().isAfter(b.lastAt()) ? e.timestamp() : b.lastAt(), samples,
+                            b.severity() == null ? e.severity() : Severity.max(b.severity(), e.severity())));
         }
 
         String text(String templateId) {
@@ -324,7 +350,9 @@ public class BaselineDetector implements Processor<String, NormalizedEvent, Stri
         ServiceModel snapshot() {
             Map<String, ServiceModel.Stats> s = new LinkedHashMap<>();
             stats.forEach((id, st) -> s.put(id, st.frozen()));
-            return new ServiceModel(drain.templates(), s, firstMinute, currentMinute, Map.copyOf(counts));
+            Map<Long, Map<String, ServiceModel.Bucket>> buckets = new TreeMap<>();
+            pending.forEach((minute, counts) -> buckets.put(minute, new LinkedHashMap<>(counts)));
+            return new ServiceModel(drain.templates(), s, firstMinute, currentMinute, Map.of(), buckets);
         }
     }
 

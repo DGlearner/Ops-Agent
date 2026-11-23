@@ -75,7 +75,8 @@ class BaselineDetectorTest {
         assertThat(alerts.isEmpty()).isTrue();
         var store = driver.<String, ServiceModel>getKeyValueStore(OpsTopology.BASELINE_STORE);
         ServiceModel checkpoint = store.get(PAYMENT);
-        assertThat(checkpoint.counts().values()).singleElement().satisfies(bucket ->
+        assertThat(checkpoint.pending().get(minute(41, 0).getEpochSecond() / 60).values())
+                .singleElement().satisfies(bucket ->
                 assertThat(bucket.count()).isEqualTo(beforeRestart));
 
         // Supply only state to a fresh topology. Previously consumed inputs are absent.
@@ -92,6 +93,30 @@ class BaselineDetectorTest {
             assertThat(alert.service()).isEqualTo(PAYMENT);
             assertThat(alert.ruleId()).isEqualTo(BaselineDetector.NEW_PATTERN);
             assertThat(alert.count()).isEqualTo(3);
+        });
+    }
+
+    @Test
+    void keepsCrossMinuteRecordsInTheirOriginalBucketsAcrossRestart() {
+        normalTraffic(0, 40);
+        String warning = "Inventory pool exhausted";
+        line(PAYMENT, minute(41, 58), Severity.LOW, warning);
+        line(PAYMENT, minute(41, 57), Severity.LOW, warning);
+        line(PAYMENT, minute(42, 1), Severity.LOW, warning);
+        var snapshot = driver.<String, ServiceModel>getKeyValueStore(OpsTopology.BASELINE_STORE).get(PAYMENT);
+        driver.close();
+        start();
+        driver.<String, ServiceModel>getKeyValueStore(OpsTopology.BASELINE_STORE).put(PAYMENT, snapshot);
+        line(PAYMENT, minute(41, 59), Severity.LOW, warning);
+        line(PAYMENT, minute(42, 10), Severity.INFO, "Payment succeeded");
+        line(PAYMENT, minute(41, 56), Severity.LOW, warning);
+        line(PAYMENT, minute(43, 10), Severity.INFO, "Payment succeeded");
+
+        assertThat(alerts.readValuesToList()).singleElement().satisfies(alert -> {
+            assertThat(alert.windowStart()).isEqualTo(minute(41, 0));
+            assertThat(alert.count()).isEqualTo(3);
+            assertThat(alert.firstEventAt()).isEqualTo(minute(41, 57));
+            assertThat(alert.lastEventAt()).isEqualTo(minute(41, 59));
         });
     }
 

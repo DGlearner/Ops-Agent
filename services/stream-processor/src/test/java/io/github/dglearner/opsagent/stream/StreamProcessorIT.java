@@ -131,7 +131,7 @@ class StreamProcessorIT {
                     JsonSerde.of(io.github.dglearner.opsagent.contracts.NormalizedEvent.class).deserializer(),
                     e -> service.equals(e.service()) && "Inventory pool exhausted".equals(e.message()), 4,
                     Duration.ofSeconds(60))).hasSize(4);
-            sendBaselineLog(producer, 0, service, warning.plusSeconds(65), "INFO", "Baseline warmup ready");
+            sendBaselineLog(producer, 0, service, warning.plusSeconds(80), "INFO", "Baseline warmup ready");
         }
         assertThat(consume(Topics.ALERTS, JsonSerde.of(Alert.class).deserializer(),
                 a -> service.equals(a.service()) && a.ruleId().equals("baseline-new-pattern"), 1,
