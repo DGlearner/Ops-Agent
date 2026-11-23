@@ -195,8 +195,8 @@ JSON Schema 放在仓库根目录 `contracts/kafka/`，供 Python 侧使用；Ja
 | 子拓扑 | 输入 | 输出 | 说明 |
 |---|---|---|---|
 | 解析 | `logs.raw` | `logs.normalized`、`logs.unparsed` | 按 `source_type` 选择解析器，之后统一脱敏（§8.1–8.2） |
-| 检测 | 解析后的 `logs.raw` 分支 + 规则全局表 | `alerts` | 解析成功后直接匹配规则 → 按 fingerprint 写内部 repartition topic → 滑动窗口计数 → 去重/抑制（§8.3）；同时保留 `logs.normalized` 输出供检索消费者使用 |
-| 基线检测 | 解析后的 `logs.raw` 分支 | `alerts` | 解析成功后直接按服务进入 Drain 和每分钟计数，新的或突增的警告、错误模板告警（§8.8） |
+| 规则检测 | 解析后的 `logs.raw` 分支 + 规则全局表 | `alerts` | 匹配规则 → 按 fingerprint repartition → 去重 → 滑动窗口计数与抑制（§8.3） |
+| 基线检测 | 按服务分区的 `logs.normalized` | `alerts` | 按服务维护 Drain 模板和每分钟计数，检测新增或突增的警告和错误（§8.8） |
 | ~~聚合~~ | — | — | 不再在 stream-processor 中做，改在 core-service 关联（§8.4） |
 
 ### 6.4 `services/core-service`
@@ -554,7 +554,7 @@ route ─┬─ chitchat / out_of_scope ─────────────�
 | Topic | Key | 值类型 | 分区 | 清理 | 生产者 | 消费者 |
 |---|---|---|---|---|---|---|
 | `logs.raw` | host | `RawLogRecord` | 6 | 保留 7 天 | ingest | stream-processor |
-| `logs.normalized` | service（缺失时用 host） | `NormalizedEvent` | 6 | 3 天 | stream-processor | core（J5，日志检索）；stream-processor 仅保留为独立输出，不再回读做检测 |
+| `logs.normalized` | service（缺失时用 host） | `NormalizedEvent` | 6 | 3 天 | stream-processor | core（日志检索）、stream-processor（基线检测） |
 | `logs.unparsed` | source_type | `UnparsedLog` | 1 | 7 天 | stream-processor | 离线分析 |
 | `rules.changelog` | rule_id | `RuleDefinition`（删除为 tombstone） | 1 | compact | core（outbox） | stream-processor |
 | `topology.changelog` | service | `TopologyEntry` | 1 | compact | core（outbox） | stream-processor。不再使用（§8.4） |
@@ -707,9 +707,8 @@ route ─┬─ chitchat / out_of_scope ─────────────�
 - **重复事件：** 同一条日志投递多次（例如客户端带同一个 `Idempotency-Key` 重试，§6.2）只计一次。计数前按 `fingerprint` + `event_id` 丢掉重复的匹配；只记匹配过规则的事件，保留窗口加宽限期的时长，相隔更久的副本不可能落进同一个窗口。Kafka 的 exactly-once 只防止流处理自身产生的重复，代替不了这一步。
 - **告警抑制：** 一个问题只告警一次：同一个 `fingerprint` 持续出现时，`suppress_for` 内不再重复告警。一个 `fingerprint` 连续 `quiet-period`（默认 2 分钟）没有匹配的事件，就算这个问题已经停止；之后再出现是新的问题，即使还在上一条告警的抑制期内，也会重新告警。否则，例如抢购时一阵调用库存失败的告警之后几分钟内出现的独立库存故障，会被前一条告警的抑制挡住。间隔短于安静期时仍然算同一个持续的问题：2026-10-17 的演练里，独立库存故障在抢购结束 41 秒后开始，从日志看“调用库存失败”一直没有停过，因此并入了抢购那次告警，没有新告警（shop-design §15）。抑制期限、窗口和过期清理都用同一个检测时间（由 `detection-time` 决定是事件时间还是接收时间），日志自身的时间只作为告警里的证据。抑制状态保存在 Kafka Streams 的状态存储中，与 offset 一起提交，重启或重放时不会重复告警；过期的记录按流时间定期清理。
 - **热更新：** 规则来自 `rules.changelog` 的全局表；规则变更后，新进入的事件立即按新规则匹配。
-- **当前 Kafka Streams 拓扑（2026-11-20）：** `logs.raw` 只解析一次。解析成功的事件一支按服务 key 写入 `logs.normalized`，供 core-service 的日志入库、检索和控制台使用；另一支在同一拓扑内直接进入规则匹配和 baseline。解析失败仍只写 `logs.unparsed`。检测分支在命中规则后按原有 fingerprint key 写入 `detect-1m`、`detect-5m`、`detect-15m` 内部 repartition topic，再执行 fingerprint + event_id 去重、滑动窗口聚合和告警抑制。这样删除了检测分支对 `logs.normalized` 的一次 Kafka consume/fetch、反序列化和 source 节点；`logs.normalized` 的对外写入仍保留，所以没有声称节省这次存储输出的 append。
-- **状态兼容：** 规则全局表、`detect-*` repartition topic、`match-dedup-*`、`windows-*`、`alert-state-*` 和 `baseline-models` 的名称及 value 类型保持不变；直接分支显式使用原来 `DetectionTimestampExtractor` 的事件时间/接收时间选择，窗口宽限期、安静期和状态提交语义不变。命中 key 仍是 fingerprint，因此分区和同一问题的去重边界不变。
-- **安全迁移：** 先让旧实例处理完当前分区并确认 offsets 已提交，再停止旧 `ops-stream-processor`，使用同一个 `application.id` 启动新拓扑，让它从 `logs.raw` 的已提交 offsets 和原有 state stores 恢复。不要让新旧两个 application 同时写 `alerts`，否则会产生重复告警。升级前保留 `logs.raw`（当前保留 7 天）、`logs.normalized` 和 Streams state/changelog 备份；启动后核对 `detect-*` 内部 topic、state restore、告警速率和 `logs.normalized` 的 core-service 消费。若无法恢复旧 state 或必须新建 application ID，应在维护窗口从明确的 raw offset 重放，并清空/隔离旧告警输出后再切换，不能把它当作无缝升级。
+- **当前 Kafka Streams 拓扑。** `logs.raw` 解析成功后，一支按服务 key 写入 `logs.normalized`，供 baseline 和 core-service 消费。规则匹配直接使用解析后的事件，按 fingerprint 写入 `detect-1m`、`detect-5m`、`detect-15m`，再做去重、滑动窗口与告警抑制。解析失败写入 `logs.unparsed`。规则分支省去了自身的 `logs.normalized` 回读依赖，baseline 继续承担该 topic 的消费成本。
+- **状态与迁移。** 规则的 repartition 名称、状态存储名称和序列化类型沿用现有定义。恢复 baseline 源会改变 baseline 任务的输入和分区归属。若已运行过把 baseline 放在 `logs.raw` 分支的版本，原有 `baseline-models` 可能按主机分区保存了不完整模型，`logs.normalized` 的消费位置也可能旧于已经发出的告警。升级前应停旧实例，记录 raw、normalized 和内部 topic 的消费位置，备份状态，并在隔离环境验证分区数、恢复结果和重放期间的告警。按已确认的切换位置重新校准 baseline，或在隔离环境重建模型后再切换。仅沿用应用 ID 和存储名无法证明可以安全恢复。
 - **默认规则（从 v1 移植并扩充，见 `services/stream-processor/src/main/resources/rules/default-rules.json`）：** SSH 暴力破解（5 分钟 ≥ 5，按 host + 来源 IP）；MySQL 连接被拒绝（1 分钟 ≥ 1）；MySQL 连接数过多；MySQL 慢查询（5 分钟 ≥ 3）；应用数据库连接错误（5 分钟 ≥ 2，按 service + host）；Nginx 5xx（5 分钟 ≥ 5，按 host）；Nginx 连不上 upstream（5 分钟 ≥ 5，按 host，high；2026-10-29 接入本机日志时加入，§8.9）；容器 OOM（≥ 1）；容器频繁重启（15 分钟 ≥ 3，按容器）；内核 OOM；磁盘使用告警（node-exporter 报告 warning 或 critical）。电商靶场（按 `event.action`）：服务连不上数据库（1 分钟 ≥ 3，按服务）；调用其他服务失败（1 分钟 ≥ 10，按服务 + 被调用方）；未处理的异常（≥ 1）；库存结算被拒、需要人工处理（≥ 1）；后台恢复步骤反复失败（5 分钟 ≥ 3）。售罄等正常业务结果不设规则。
 - **样例数据的结果：** 重放 `datasets/aiops_mixed_incident_small.jsonl` 产生 7 条告警：SSH 暴力破解、MySQL 连接被拒绝、MySQL 连接数过多、payment-api 数据库连接错误、web-01 的 5xx 突增、api-gateway 容器 OOM、api-gateway 频繁重启（拓扑测试和真实 Kafka 上的端到端运行结果一致）。
 - **规则来源：** J3 之前没有 core-service，stream-processor 在 `local` 配置下启动时把 `default-rules.json` 写入 `rules.changelog`；J3 起由 core-service 管理。
@@ -791,7 +790,7 @@ resolved -> open    (reopen, only before closed)
   - `baseline-error-spike`：已知的警告或错误模板，一分钟内不少于 5 行，并且高于基线均值 4 个标准差；之后 10 分钟内这个模板不再告警。
 - **校准：** 一个服务在最先出现后的 30 分钟内只学习、不告警；这期间出现的模板都算正常。部署后要先跑一段正常流量。
 - **不检测下降：** 普通日志变少分不清是故障还是顾客少了（停掉演练流量就会全部下降），没有流量指标时只会制造误报。指标（P2c）之后再考虑。
-- **流处理的实现：** Kafka Streams 的 Processor API。解析后的分支按服务 key 进入 baseline，一个服务的日志都到同一个任务、按顺序处理；`logs.normalized` 仍作为独立输出给 core-service，不再作为检测输入回读。每个服务的模型（模板、每个模板的基线、当前分钟的计数和样本）在内存里计数，每次一分钟结束时写入状态存储（changelog 备份，`exactly_once_v2` 下与 offset 一起提交），重启后从存储恢复。一分钟由这个服务下一行日志的到来结束；服务不再写日志时，由 stream time 的定时器（每 15 s，宽限 10 s）结束。服务沉寂超过 3 小时，基线按经过的分钟数一次衰减，不逐分钟补算。时间与规则相同，用检测时间。
+- **流处理的实现。** Baseline 消费按服务 key 写入的 `logs.normalized`，使来自不同主机的同一服务事件汇聚到一个任务。源端提取事件时间或接收时间，以此驱动分钟计数和 stream-time 定时器。当前分钟的计数也写入带缓存的状态存储，可随消费位置提交。恢复后，同一分区其他服务推进的流时间也能触发沉寂服务的分钟结算。服务沉寂超过 3 小时时，基线按经过的分钟数一次衰减。
 - **告警：** `rule_id` 是 `baseline-new-pattern` 或 `baseline-error-spike`，`group_values` 带服务和模板，样本是这一分钟的前 5 行，摘要如 `New warning pattern in payment-service: "Failed to obtain JDBC Connection for order <*>" (5 in its first 5 min)`。告警 id 由指纹和分钟决定，重放不会重复。
 
 **与规则检测的对比（2026-10-20，开发服务器，演示环境，每秒 5 单的正常流量）：** 同一套演练，按两种检测各自的告警打分（`rule_id` 以 `baseline-` 开头的是基线检测的）。每个故障从注入起算到结束后 4 分钟为它的窗口，窗口之外的告警都算误报。

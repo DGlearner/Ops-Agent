@@ -110,6 +110,45 @@ class StreamProcessorIT {
     }
 
     @Test
+    void baselineCombinesOneServicesLogsFromDifferentRawPartitions() {
+        String service = "multi-host-baseline-it";
+        Instant start = Instant.now().truncatedTo(ChronoUnit.MINUTES);
+        Instant warning = start.plus(Duration.ofMinutes(31));
+        try (var producer = new KafkaProducer<>(Map.<String, Object>of("bootstrap.servers",
+                KAFKA.getBootstrapServers()), new StringSerializer(), JsonSerde.of(RawLogRecord.class).serializer())) {
+            sendBaselineLog(producer, 0, service, start, "INFO", "Baseline warmup ready");
+            sendBaselineLog(producer, 1, service, start, "INFO", "Baseline warmup ready");
+            producer.flush();
+            for (int partition = 0; partition < 2; partition++) {
+                for (int i = 0; i < 2; i++) {
+                    sendBaselineLog(producer, partition, service, warning.plusSeconds(i), "WARN",
+                            "Inventory pool exhausted");
+                }
+            }
+            producer.flush();
+            // Wait until all four warnings have crossed the service partition before closing their minute.
+            assertThat(consume(Topics.LOGS_NORMALIZED,
+                    JsonSerde.of(io.github.dglearner.opsagent.contracts.NormalizedEvent.class).deserializer(),
+                    e -> service.equals(e.service()) && "Inventory pool exhausted".equals(e.message()), 4,
+                    Duration.ofSeconds(60))).hasSize(4);
+            sendBaselineLog(producer, 0, service, warning.plusSeconds(65), "INFO", "Baseline warmup ready");
+        }
+        assertThat(consume(Topics.ALERTS, JsonSerde.of(Alert.class).deserializer(),
+                a -> service.equals(a.service()) && a.ruleId().equals("baseline-new-pattern"), 1,
+                Duration.ofSeconds(60))).singleElement().satisfies(a -> assertThat(a.count()).isEqualTo(4));
+    }
+
+    private static void sendBaselineLog(KafkaProducer<String, RawLogRecord> producer, int partition, String service,
+            Instant at, String level, String message) {
+        String host = "baseline-host-" + partition;
+        String log = """
+                {"@timestamp":"%s","log":{"level":"%s"},"message":"%s"}
+                """.formatted(at, level, message).strip();
+        producer.send(new ProducerRecord<>(Topics.LOGS_RAW, partition, host,
+                new RawLogRecord(Ids.newId(), null, "it", SourceType.APP_SERVICE, host, service, null, log, at)));
+    }
+
+    @Test
     void undeserializableRecordsGoToTheDeadLetterTopic() {
         try (var producer = new KafkaProducer<>(Map.<String, Object>of("bootstrap.servers",
                 KAFKA.getBootstrapServers()), new StringSerializer(), new ByteArraySerializer())) {

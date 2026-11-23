@@ -29,6 +29,8 @@ import org.apache.kafka.streams.TopologyTestDriver;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** The baseline detector inside the real topology, fed parsed raw ECS lines (docs/project-design.md §8.8). */
 class BaselineDetectorTest {
@@ -60,6 +62,37 @@ class BaselineDetectorTest {
     @AfterEach
     void close() {
         driver.close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void restoresInFlightMinute(boolean receivesLastWarningAfterRestart) {
+        normalTraffic(0, 40);
+        int beforeRestart = receivesLastWarningAfterRestart ? 2 : 3;
+        for (int i = 0; i < beforeRestart; i++) {
+            line(PAYMENT, minute(41, i), Severity.LOW, "Inventory pool exhausted");
+        }
+        assertThat(alerts.isEmpty()).isTrue();
+        var store = driver.<String, ServiceModel>getKeyValueStore(OpsTopology.BASELINE_STORE);
+        ServiceModel checkpoint = store.get(PAYMENT);
+        assertThat(checkpoint.counts().values()).singleElement().satisfies(bucket ->
+                assertThat(bucket.count()).isEqualTo(beforeRestart));
+
+        // Supply only state to a fresh topology. Previously consumed inputs are absent.
+        driver.close();
+        start();
+        driver.<String, ServiceModel>getKeyValueStore(OpsTopology.BASELINE_STORE).put(PAYMENT, checkpoint);
+        if (receivesLastWarningAfterRestart) {
+            line(PAYMENT, minute(41, 3), Severity.LOW, "Inventory pool exhausted");
+        }
+        for (int minute = 42; minute <= 44; minute++) {
+            line("order-service", minute(minute, 15), Severity.INFO, "Order created");
+        }
+        assertThat(alerts.readValuesToList()).singleElement().satisfies(alert -> {
+            assertThat(alert.service()).isEqualTo(PAYMENT);
+            assertThat(alert.ruleId()).isEqualTo(BaselineDetector.NEW_PATTERN);
+            assertThat(alert.count()).isEqualTo(3);
+        });
     }
 
     @Test
@@ -209,6 +242,7 @@ class BaselineDetectorTest {
                 + "\",\"event\":{\"action\":\"app_log\"}}";
         RawLogRecord record = new RawLogRecord(UUID.nameUUIDFromBytes(("e" + seq++).getBytes()), null,
                 "test", SourceType.APP_SERVICE, "vps", service, null, json, at);
-        logs.pipeInput("vps", record, at);
+        // Broker time is fixed. Minute boundaries and silent-service punctuation must use parsed event time.
+        logs.pipeInput("vps", record, T0);
     }
 }

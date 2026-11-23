@@ -13,6 +13,7 @@ import io.github.dglearner.opsagent.stream.baseline.ServiceModel;
 import io.github.dglearner.opsagent.stream.config.StreamProperties;
 import io.github.dglearner.opsagent.stream.detect.AlertFactory;
 import io.github.dglearner.opsagent.stream.detect.AlertSuppressor;
+import io.github.dglearner.opsagent.stream.detect.DetectionTimestampExtractor;
 import io.github.dglearner.opsagent.stream.detect.DetectionTimestampProcessor;
 import io.github.dglearner.opsagent.stream.detect.DuplicateMatchFilter;
 import io.github.dglearner.opsagent.stream.detect.RuleMatch;
@@ -50,8 +51,8 @@ import org.apache.kafka.streams.state.WindowStore;
  *                              ├── match rules (global table rules.changelog) ── per window tier:
  *                              │      repartition by fingerprint ── drop duplicate events ── sliding-window count
  *                              │      ── threshold ── suppression ── alerts
- *                              ├── baseline: templates (Drain) and per-minute counts per service ── alerts
  *                              └── logs.unparsed
+ * logs.normalized ── baseline: templates (Drain) and per-minute counts per service ── alerts
  * </pre>
  *
  * Window sizes are fixed per sub-topology, so each supported tier (1, 5, 15 minutes) has its own branch and rules are
@@ -134,18 +135,22 @@ public class OpsTopology {
                 Materialized.<String, RuleDefinition>as(Stores.inMemoryKeyValueStore(RULES_STORE))
                         .withKeySerde(STRING).withValueSerde(RULE));
 
-        // The old source extractor ran after a Kafka round trip through logs.normalized. Preserve its timestamp
-        // choice explicitly while avoiding that round trip for detection and baseline processing.
+        // Rule matches carry the selected detection time into their fingerprint repartition topics.
         KStream<String, NormalizedEvent> detected = parsed
                 .process(() -> new DetectionTimestampProcessor(properties.detectionTime()),
                         Named.as("set-detection-time"));
         KStream<String, RuleMatch> matches = detected
                 .process(() -> new RuleMatchProcessor(RULES_STORE, meters), Named.as("match-rules"));
         if (baseline.enabled()) {
-            // The parsed branch is already keyed by service: a service's lines reach one task, in order.
+            // Changing a key in the raw branch leaves it on the host partition. Read the service-keyed topic
+            // so all hosts of a service share a model, and stream-time punctuation uses detection time.
+            KStream<String, NormalizedEvent> baselineInput = builder.stream(Topics.LOGS_NORMALIZED,
+                    Consumed.with(STRING, NORMALIZED)
+                            .withTimestampExtractor(new DetectionTimestampExtractor(properties.detectionTime()))
+                            .withName("read-normalized"));
             builder.addStateStore(Stores.keyValueStoreBuilder(Stores.persistentKeyValueStore(BASELINE_STORE), STRING,
-                    BASELINE));
-            detected.process(() -> new BaselineDetector(BASELINE_STORE, baseline, properties.maxSampleEvents(), clock),
+                    BASELINE).withCachingEnabled());
+            baselineInput.process(() -> new BaselineDetector(BASELINE_STORE, baseline, properties.maxSampleEvents(), clock),
                             Named.as("baseline"), BASELINE_STORE)
                     .to(Topics.ALERTS, Produced.with(STRING, ALERT).withName("write-baseline-alerts"));
         }

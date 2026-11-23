@@ -37,8 +37,8 @@ import org.apache.kafka.streams.state.KeyValueStore;
  * <p>Nothing alerts during a service's first {@code calibration}; what appears then is its normal. A drop in ordinary
  * lines is not looked for: without traffic figures it cannot be told from fewer customers.
  *
- * <p>The input is keyed by service, so a service's lines all come to one task, in order. Models live in memory while
- * a minute is counted and are written to the store whenever a minute closes; a minute closes when a later line of the
+ * <p>The input is keyed by service, so a service's lines all come to one task. The store includes the current minute
+ * so its counts can be committed with the input offsets. A minute closes when a later line of the
  * service arrives, or by stream-time punctuation for a service that went silent. Times are detection time (the record
  * timestamp), as for the rules.
  */
@@ -59,6 +59,7 @@ public class BaselineDetector implements Processor<String, NormalizedEvent, Stri
     private final Map<String, Working> models = new HashMap<>();
     private ProcessorContext<String, Alert> context;
     private KeyValueStore<String, ServiceModel> store;
+    private boolean pendingRestored;
 
     public BaselineDetector(String storeName, BaselineProperties properties, int maxSamples, Clock clock) {
         this.storeName = storeName;
@@ -91,16 +92,29 @@ public class BaselineDetector implements Processor<String, NormalizedEvent, Stri
             closeUntil(service, model, minute);
         }
         Drain.Template template = model.drain.add(event.message());
-        if (template == null) {
-            return;
+        if (template != null) {
+            model.count(template, event, maxSamples);
+            model.stats.computeIfAbsent(template.id(), id -> new Stats(model.currentMinute));
+            model.stats.get(template.id()).raise(event.severity());
         }
-        model.count(template, event, maxSamples);
-        model.stats.computeIfAbsent(template.id(), id -> new Stats(model.currentMinute));
-        model.stats.get(template.id()).raise(event.severity());
+        store.put(service, model.snapshot());
     }
 
     /** Closes the minutes of every service whose minute ended more than the grace ago, by stream time. */
     private void closeSilent(long streamTime) {
+        if (!pendingRestored) {
+            // Punctuation runs after Kafka Streams has restored the store. Include services that have gone quiet
+            // and have therefore received no record in this processor instance.
+            try (var entries = store.all()) {
+                while (entries.hasNext()) {
+                    var entry = entries.next();
+                    if (!entry.value.counts().isEmpty()) {
+                        models.computeIfAbsent(entry.key, service -> load(service, entry.value));
+                    }
+                }
+            }
+            pendingRestored = true;
+        }
         long closable = Math.floorDiv(streamTime - properties.grace().toMillis(), 60_000L);
         models.forEach((service, model) -> {
             if (model.currentMinute >= 0 && model.currentMinute < closable) {
@@ -251,7 +265,10 @@ public class BaselineDetector implements Processor<String, NormalizedEvent, Stri
     }
 
     private Working load(String service) {
-        ServiceModel stored = store.get(service);
+        return load(service, store.get(service));
+    }
+
+    private Working load(String service, ServiceModel stored) {
         Working model = new Working(Drain.restore(stored == null ? List.of() : stored.templates(),
                 properties.similarity(), properties.maxTemplates(),
                 tokens -> Ids.nameBased(service + "|" + String.join(" ", tokens)).toString().substring(0, 12)));
