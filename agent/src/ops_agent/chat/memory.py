@@ -18,6 +18,7 @@ import json
 import sqlite3
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -127,7 +128,7 @@ class ChatStore:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         with self._lock:
             self._db.execute("PRAGMA foreign_keys = ON")
             self._db.execute("PRAGMA journal_mode = WAL")
@@ -142,6 +143,18 @@ class ChatStore:
                              (_now(), json.dumps({"status": "unknown", "executed": None, "at": _now(),
                                                   "summary": "执行过程中服务停止了，不知道是否已生效；请在 Incident 详情里核对"},
                                                  ensure_ascii=False)))
+
+    @contextmanager
+    def answer_transaction(self):
+        """Save the assistant message, references, and terminal run state together."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self._db.commit()
+            except BaseException:
+                self._db.rollback()
+                raise
 
     def create_session(self) -> dict:
         now = _now()

@@ -236,14 +236,41 @@ class ChatAgent:
         """The events of one answer, ending with done. thinking: the model reasons at length before it answers
         (slower, and its reasoning streams), None for the configured default. plan: going on from a questionnaire
         (resume_plan); question is then the user's answers in words."""
-        session = self._store.session(session_id)
-        if session is None:
-            raise UnknownSession(session_id)
         message_id = str(uuid.uuid4())
         run_id = str(uuid.uuid4())
         trigger = "questionnaire_reply" if plan else "user_message"
-        if not self._store.add_run(run_id, session_id, request_id, trigger, message_id):
-            raise DuplicateRequest(request_id)
+        try:
+            session = self._store.session(session_id)
+            if session is None:
+                raise UnknownSession(session_id)
+            if not self._store.add_run(run_id, session_id, request_id, trigger, message_id):
+                raise DuplicateRequest(request_id)
+            async with aclosing(self._answer(session, question, tz_name, thinking, plan, page,
+                                            message_id, run_id, trigger)) as events:
+                async for item in events:
+                    yield item
+        except (UnknownSession, DuplicateRequest):
+            raise
+        except (asyncio.CancelledError, GeneratorExit):
+            self._finish_interrupted(run_id, "cancelled")
+            raise
+        except Exception:
+            log.exception("chat: could not initialize or save run %s", run_id)
+            self._finish_interrupted(run_id, "failed")
+            yield "error", {"message": "无法初始化会话或保存回答。请刷新会话确认已保存的内容。"}
+            yield "done", {"message_id": message_id, "status": "failed", "run_id": run_id,
+                           "run_status": "failed", "paused": False, "actions": 0}
+
+    def _finish_interrupted(self, run_id: str, status: str) -> None:
+        try:
+            self._store.finish_run(run_id, status, None, None, None)
+        except Exception:
+            log.exception("chat: could not persist interrupted run %s", run_id)
+
+    async def _answer(self, session: dict, question: str, tz_name: str | None, thinking: bool | None,
+                      plan: dict | None, page: dict | None, message_id: str, run_id: str,
+                      trigger: str) -> AsyncIterator[tuple[str, dict]]:
+        session_id = session["session_id"]
         if plan is None:
             waiting = self._store.open_pause(session_id)
             if waiting:
@@ -314,31 +341,31 @@ class ChatAgent:
                                     "degraded": state.get("degraded", False),
                                     "model": self.model.name if self.model else None, "thinking": thinking,
                                     **ledger.summary()})
-            self._store.add_message(session_id, "assistant", recorder.answer, status, trace, message_id)
             updates: dict = {"refs": refs.as_json()}
             if status == "completed" and state.get("focus") is not None:
                 updates["focus"] = state["focus"]
-            self._store.update_session(session_id, **updates)
             case = run.work.get("case")
             snapshot = self._snapshot(run, now, trigger, plan, page, memory, session)
             ended = run_status(status, state, len(proposed))
-            self._store.finish_run(run_id, ended, case["case_id"] if case else None, snapshot,
-                                   snapshot_digest(snapshot), ledger.as_dict())
+            with self._store.answer_transaction():
+                self._store.add_message(session_id, "assistant", recorder.answer, status, trace, message_id)
+                self._store.update_session(session_id, **updates)
+                self._store.finish_run(run_id, ended, case["case_id"] if case else None, snapshot,
+                                       snapshot_digest(snapshot), ledger.as_dict())
             return {"message_id": message_id, "status": status, "run_id": run_id, "run_status": ended,
                     "case_id": case["case_id"] if case else None,
                     "route": decision.route if decision else None, **trace["metrics"],
                     "paused": status == "completed" and bool(state.get("pause")), "actions": len(proposed)}
 
-        yield "meta", {"message_id": message_id, "session_id": session_id}
         start: dict = {}
-        if plan:
-            # The route was decided when the question was first asked; the answer goes on from locate.
-            start = {"decision": plan["decision"]}
-            resumed = {**plan["decision"].as_dict(), "resumed": True, "duration_ms": 0,
-                       "reason": "接着回答上一个问题：" + plan["question"][:40]}
-            recorder.record("route", resumed)
-            yield "route", resumed
         try:
+            yield "meta", {"message_id": message_id, "session_id": session_id}
+            if plan:
+                start = {"decision": plan["decision"]}
+                resumed = {**plan["decision"].as_dict(), "resumed": True, "duration_ms": 0,
+                           "reason": "接着回答上一个问题：" + plan["question"][:40]}
+                recorder.record("route", resumed)
+                yield "route", resumed
             async with aclosing(self._graph.astream(start, context=run, stream_mode=["custom", "values"])) as events:
                 async for mode, chunk in events:
                     if mode == "custom":
@@ -371,7 +398,10 @@ class ChatAgent:
         finally:
             # Every way out keeps the answer, a cancelled one as far as it got; no awaiting, the task may be ending.
             done = save()
-        self._maybe_summarize(session_id)
+        try:
+            self._maybe_summarize(session_id)
+        except Exception:
+            log.exception("chat: could not schedule summary for run %s", run_id)
         yield "done", done
 
     @staticmethod

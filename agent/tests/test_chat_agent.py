@@ -1,5 +1,7 @@
 import asyncio
 import json
+import sqlite3
+import httpx
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -15,6 +17,48 @@ from ops_agent.chat.tools import ChatTools
 @pytest.fixture
 def core():
     return ChatCore()
+
+
+async def test_optional_analysis_failure_keeps_alerts_and_marks_answer_degraded(store):
+    class PartialCore(ChatCore):
+        def handle(self, request):
+            if request.url.path.endswith("/analyses"):
+                return httpx.Response(503, json={"detail": "unavailable"})
+            return super().handle(request)
+
+    sid = store.create_session()["session_id"]
+    events = await collect(agent(PartialCore(), store).ask(sid, "刚才下单为什么失败？"))
+    assert of(events, "done")[0]["degraded"]
+    assert "后台分析" in answer(events) and "[A1]" in answer(events)
+
+
+async def test_empty_model_answer_uses_fetched_evidence(core, store):
+    sid = store.create_session()["session_id"]
+    events = await collect(agent(core, store, ScriptedStreamingModel(Script(content="  "))).ask(
+        sid, "刚才下单为什么失败？"))
+    assert of(events, "done")[0]["degraded"] and "[A1]" in answer(events)
+
+
+@pytest.mark.parametrize("stage", ["initialization", "save"])
+async def test_storage_failure_ends_the_stream_and_run(core, store, monkeypatch, stage):
+    sid = store.create_session()["session_id"]
+    chat = agent(core, store)
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("injected failure")
+
+    if stage == "initialization":
+        monkeypatch.setattr(chat._memory, "recall", fail)
+    else:
+        monkeypatch.setattr(store, "update_session", fail)
+        # Bypass the separate title update during initialization.
+        store_title = store.session(sid)
+        monkeypatch.setattr(store, "session", lambda _: {**store_title, "title": "已有会话"})
+    events = await collect(chat.ask(sid, "刚才下单为什么失败？"))
+    done = of(events, "done")[0]
+    assert of(events, "error") and done["status"] == "failed"
+    assert store.run(done["run_id"])["status"] == "failed"
+    assert not any(m["role"] == "assistant" for m in store.messages(sid))
 
 
 @pytest.fixture

@@ -264,6 +264,8 @@ async def _replayed(earlier: dict) -> AsyncIterator[dict]:
         yield event("action", card)
     if trace.get("questionnaire"):
         yield event("questionnaire", trace["questionnaire"])
+    if run["status"] == "failed" and not message:
+        yield event("error", {"message": "上一次请求失败，未能保存回答。"})
     yield event("citations", {"items": trace.get("citations") or []})
     yield event("done", {"message_id": run["message_id"], "status": message.get("status", run["status"]),
                          "run_id": run["run_id"], "run_status": run["status"], "case_id": run["case_id"],

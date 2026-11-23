@@ -51,7 +51,7 @@ from . import knowledge as knowledge_cards
 from .evidence import citations
 from .llm import StreamingModel
 from .router import OPS_ROUTES, Decision, Entities, Router
-from .tools import MAX_ALERTS, ChatTools, ToolResult, _involved
+from .tools import MAX_ALERTS, ChatTools, ToolResult, _involved, optional_read
 from .usage import STEP, Ledger
 from . import diagnostics
 from .diagnostics import DiagnosisDesk
@@ -238,11 +238,21 @@ async def knowledge(state: ChatState, runtime: Runtime[Run]) -> dict:
         say(runtime, prompts.NO_MODEL_KNOWLEDGE)
         return {"answer": prompts.NO_MODEL_KNOWLEDGE}
     system = prompts.KNOWLEDGE.format(context=prompts.context_block(run.memory["focus"], run.memory["summary"]))
-    turn = await run.model.stream([{"role": "system", "content": system}, *run.memory["history"],
-                                   {"role": "user", "content": run.question}],
-                                  on_reasoning=lambda d: emit(runtime, "thinking", {"delta": d}),
-                                  on_content=lambda d: say(runtime, d), thinking=run.thinking)
-    return {"answer": turn.content}
+    try:
+        await run.model.stream([{"role": "system", "content": system}, *run.memory["history"],
+                                {"role": "user", "content": run.question}],
+                               on_reasoning=lambda d: emit(runtime, "thinking", {"delta": d}),
+                               on_content=lambda d: say(runtime, d), thinking=run.thinking)
+        if not "".join(run.answered).strip():
+            raise RuntimeError("模型返回空正文")
+    except Exception:
+        log.warning("chat knowledge answer unavailable", exc_info=True)
+        if run.answered:
+            emit(runtime, "interim", {"text": "".join(run.answered)})
+            run.answered.clear()
+        say(runtime, "知识问答模型暂时不可用，请稍后再试。")
+        return {"answer": "".join(run.answered), "degraded": True}
+    return {"answer": "".join(run.answered)}
 
 
 async def locate(state: ChatState, runtime: Runtime[Run]) -> dict:
@@ -311,8 +321,10 @@ async def gather(state: ChatState, runtime: Runtime[Run]) -> dict:
             pointed = [h.component for h in rule_attribution(incident, raw["alerts"])]
             s.result = f"{min(len(raw['alerts']), MAX_ALERTS)} 条告警，规则指向 " + ("、".join(pointed) or "不明确") + (
                 "；日志：" + "、".join(f"{svc} {sum(c['count'] for c in got['events'])} 行"
-                                      f"（警告和错误 {len(got['errors'])} 条）" for svc, got in raw["logs"].items())
+                                      for svc, got in raw["logs"].items() if got["events"] is not None)
                 if raw["logs"] else "")
+            if raw["unavailable"]:
+                s.result += "。查询失败：" + "、".join(raw["unavailable"])
             return raw
 
     async def alerts() -> list[dict]:
@@ -323,10 +335,15 @@ async def gather(state: ChatState, runtime: Runtime[Run]) -> dict:
             return result
 
     status = state["decision"].route == "ops_query" and scope["kind"] == "window"
-    fetched = await asyncio.gather(*(detail(i) for i in incidents[:DETAILED]),
-                                   *([alerts()] if status or not incidents else []))
+    unavailable: list[str] = []
+    details = incidents[:DETAILED]
+    fetched = await asyncio.gather(*(optional_read(detail(i), f"{run.tools.brief(i)['ref']} 告警", unavailable)
+                                     for i in details),
+                                   *([optional_read(alerts(), "最近告警", unavailable)] if status or not incidents else []))
     # Refs in the incidents' order, whichever fetch finished first.
-    pack["incidents"] = [run.tools.shape_detail(i, raw) for i, raw in zip(incidents[:DETAILED], fetched)]
+    pack["incidents"] = [run.tools.shape_detail(i, raw) if raw is not None else
+                         {**run.tools.brief(i), "unavailable_sources": ["告警"]}
+                         for i, raw in zip(details, fetched)]
     if len(incidents) > DETAILED:
         others = []
         for incident in incidents[DETAILED:DETAILED + 7]:
@@ -334,14 +351,20 @@ async def gather(state: ChatState, runtime: Runtime[Run]) -> dict:
             brief["rule_attribution"] = _pointed_at(incident)
             others.append(brief)
         pack["other_incidents"] = others
-    if status or not incidents:
+    if (status or not incidents) and fetched[-1] is not None:
         pack["recent_alerts"] = fetched[-1]
+    if unavailable or any(i.get("unavailable_sources") for i in pack["incidents"]):
+        pack["unavailable_sources"] = sorted(set(unavailable) | {
+            f"{i['ref']} {source}" for i in pack["incidents"] for source in i.get("unavailable_sources", [])})
     if len(incidents) > 1:
         pack["incident_timing"] = _timing(run.tools, incidents[:DETAILED + 7])
-    if incidents and state["decision"].route == "ops_diagnosis" and (run.cases or run.books):
-        await _casework(runtime, state, incidents[:DETAILED], fetched[:len(incidents[:DETAILED])], pack)
+    if (incidents and all(raw is not None for raw in fetched[:len(details)])
+            and state["decision"].route == "ops_diagnosis" and (run.cases or run.books)):
+        await _casework(runtime, state, details, fetched[:len(details)], pack)
     if run.diagnostics:
         for incident, raw, shaped in zip(incidents[:DETAILED], fetched, pack["incidents"]):
+            if raw is None or "后台分析" in raw["unavailable"]:
+                continue
             task = run.diagnostics.observe(shaped["ref"], incident, raw)
             if task:
                 emit(runtime, "analysis", task)
@@ -351,7 +374,8 @@ async def gather(state: ChatState, runtime: Runtime[Run]) -> dict:
                 and state["decision"].route == "ops_diagnosis" and not run.work.get("match")
                 and not diagnostics.REANALYSE.search(run.question)):
             shaped, raw = pack["incidents"][0], fetched[0]
-            if raw["alerts"] and not shaped.get("background_analysis"):
+            if (raw is not None and "后台分析" not in raw["unavailable"]
+                    and raw["alerts"] and not shaped.get("background_analysis")):
                 task, note = await run.diagnostics.delegate(shaped["ref"], "现有证据尚无适用的后台分析或 Runbook")
                 shaped["diagnosis_dispatch"] = note
                 if task:
@@ -363,7 +387,7 @@ async def gather(state: ChatState, runtime: Runtime[Run]) -> dict:
         if known:
             async with step(runtime, "recall", "读取已审核的运维经验") as s:
                 s.result = f"{len(known)} 条：" + "；".join(m["text"][:30] for m in known)
-    return {"pack": pack, "known": known}
+    return {"pack": pack, "known": known, "degraded": bool(pack.get("unavailable_sources"))}
 
 
 async def reason(state: ChatState, runtime: Runtime[Run]) -> dict:
@@ -373,7 +397,7 @@ async def reason(state: ChatState, runtime: Runtime[Run]) -> dict:
         say(runtime, written_answer(state["pack"], diagnosis, degraded=False))
         if diagnosis and HANDLE.search(run.question):
             await _runbook_card(runtime, state["pack"])
-        return {"answer": "".join(run.answered), "tool_calls": 0, "degraded": False}
+        return {"answer": "".join(run.answered), "tool_calls": 0, "degraded": state.get("degraded", False)}
     messages = prompts.ops_messages(run.question, state["pack"], diagnosis=diagnosis, now=run.now, tz=str(run.tz),
                                     focus=run.memory["focus"], summary=run.memory["summary"],
                                     history=run.memory["history"], max_tool_calls=run.max_tool_calls,
@@ -401,7 +425,9 @@ async def reason(state: ChatState, runtime: Runtime[Run]) -> dict:
                                           on_reasoning=lambda d: emit(runtime, "thinking", {"delta": d}),
                                           on_content=go_on, thinking=run.thinking)
             if not turn.tool_calls:
-                return {"answer": "".join(run.answered), "tool_calls": calls, "degraded": False}
+                if not "".join(run.answered).strip():
+                    raise RuntimeError("模型返回空正文")
+                return {"answer": "".join(run.answered), "tool_calls": calls, "degraded": state.get("degraded", False)}
             run.kept = bool(run.answered) and all(c.name in CARD_TOOLS for c in turn.tool_calls)
             if run.answered and not run.kept:
                 # Written before the model decided to look further: a note on the way, not the answer. Before a
@@ -415,7 +441,7 @@ async def reason(state: ChatState, runtime: Runtime[Run]) -> dict:
                 if questionnaire:
                     if not run.answered:
                         say(runtime, "需要先确认几件事：")
-                    return {"answer": "".join(run.answered), "tool_calls": calls, "degraded": False,
+                    return {"answer": "".join(run.answered), "tool_calls": calls, "degraded": state.get("degraded", False),
                             "pause": questionnaire}
             for call in turn.tool_calls:
                 if call.name == "ask_user":
@@ -448,6 +474,9 @@ async def reason(state: ChatState, runtime: Runtime[Run]) -> dict:
 
 async def verify(state: ChatState, runtime: Runtime[Run]) -> dict:
     run = runtime.context
+    unavailable = state.get("pack", {}).get("unavailable_sources")
+    if unavailable:
+        say(runtime, "\n\n> 部分证据查询失败：" + "、".join(unavailable) + "。这些数据的状态暂不明确。")
     if run.proposed and claimed("".join(run.answered)):
         # The model said it was done; the card is still waiting. The user is told so, in so many words.
         say(runtime, "\n\n> 注意：上面的操作还没有执行，卡片在等待你确认；做没做成以确认后的回执为准。")
@@ -678,8 +707,9 @@ def written_answer(pack: dict, diagnosis: bool, degraded: bool) -> str:
             attribution = i.get("rule_attribution") or []
             if not i.get("alerts"):
                 lines.append("- 当前告警证据不足，不能确认根因或判断系统正常；重新分析不保证产生新证据。")
-            lines.append("- 规则归因：" + ("；".join(f"{h['basis']}，可能在 {h['component']}" for h in attribution)
-                                          if attribution else "告警没有明确的指向"))
+            if "告警" not in i.get("unavailable_sources", []):
+                lines.append("- 规则归因：" + ("；".join(f"{h['basis']}，可能在 {h['component']}" for h in attribution)
+                                              if attribution else "告警没有明确的指向"))
             if i.get("alerts"):
                 first = i["alerts"][0]
                 lines.append(f"- 最早的告警：{first['summary']} [{first['ref']}]")

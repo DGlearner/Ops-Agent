@@ -105,11 +105,16 @@ class CoreApi:
         if response.status_code != 200:
             detail = response.text[:300]
             try:
-                detail = response.json().get("detail", detail)
+                payload = response.json()
+                if isinstance(payload, dict):
+                    detail = payload.get("detail", detail)
             except ValueError:
                 pass
             raise CoreApiError(f"GET {path}: {response.status_code} {detail}")
-        return response.json()
+        try:
+            return response.json()
+        except ValueError as e:
+            raise CoreApiError(f"GET {path}: invalid JSON response") from e
 
 
 @dataclass(frozen=True)

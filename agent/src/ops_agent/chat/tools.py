@@ -38,6 +38,16 @@ class ToolResult:
     ok: bool = True
 
 
+async def optional_read(read, name: str, unavailable: list[str]):
+    """Keep dependency failure distinct from a successful empty response."""
+    try:
+        return await read
+    except CoreApiError:
+        log.warning("chat evidence unavailable: %s", name, exc_info=True)
+        unavailable.append(name)
+        return None
+
+
 class ChatTools:
     def __init__(self, core: CoreApi, refs: RefTable, now: datetime, tz: ZoneInfo):
         self._core = core
@@ -106,21 +116,28 @@ class ChatTools:
         their refs are given afterwards in their own order (shape_detail): A1 is the same alert however the
         requests happen to finish."""
         incident_id = incident["incident_id"]
-        services = await self._logging_services(incident)
+        unavailable: list[str] = []
+        services = await optional_read(self._logging_services(incident), "服务拓扑", unavailable)
+        if services is None:
+            services = list(incident.get("services", []))[:LOG_SERVICES]
         start = parse_time(incident["opened_at"]) - LOG_MARGIN
         end = parse_time(incident["last_alert_at"]) + LOG_MARGIN
         alerts, timeline, analyses, *logs = await asyncio.gather(
             asyncio.to_thread(self._core.incident_alerts, incident_id),
-            asyncio.to_thread(self._core.incident_timeline, incident_id),
-            asyncio.to_thread(self._core.analyses, incident_id),
-            *(self._service_logs(s, start, end) for s in services))
-        return {"alerts": sorted(alerts, key=lambda a: a["created_at"]), "timeline": timeline, "analyses": analyses,
+            optional_read(asyncio.to_thread(self._core.incident_timeline, incident_id), "时间线", unavailable),
+            optional_read(asyncio.to_thread(self._core.analyses, incident_id), "后台分析", unavailable),
+            *(self._service_logs(s, start, end, unavailable) for s in services))
+        return {"alerts": sorted(alerts, key=lambda a: a["created_at"]),
+                "timeline": timeline or [], "analyses": analyses or [], "unavailable": sorted(unavailable),
                 "logs": dict(zip(services, logs))}
 
     def shape_detail(self, incident: dict, raw: dict, max_alerts: int = MAX_ALERTS) -> dict:
         incident_id = incident["incident_id"]
         alerts = raw["alerts"]
         result = self.brief(incident)
+        unavailable = raw.get("unavailable", [])
+        if unavailable:
+            result["unavailable_sources"] = unavailable
         result["rule_attribution"] = [{"component": h.component, "basis": h.cause}
                                       for h in rule_attribution(incident, alerts)]
         completed = diagnostics.latest(incident, raw)
@@ -138,12 +155,15 @@ class ChatTools:
                 "causes": [{"component": h["component"], "cause": h.get("cause"), "confidence": h["confidence"]}
                            for h in completed.get("hypotheses") or []]}
         if raw["logs"]:
-            result["service_logs"] = {service: {"events": got["events"],
-                                                "warnings_and_errors": [self._line(line, incident_id)
-                                                                        for line in got["errors"]]}
+            result["service_logs"] = {service: {
+                **({"events": got["events"]} if got["events"] is not None else {}),
+                **({"warnings_and_errors": [self._line(line, incident_id) for line in got["errors"]]}
+                   if got["errors"] is not None else {})}
                                       for service, got in raw["logs"].items()}
-        result["status_changes"] = [{"to": e["to_status"], "at": self.local(e["at"])}
-                                    for e in raw["timeline"] if e["type"] == "STATUS_CHANGED" and e.get("to_status")]
+        if "时间线" not in unavailable:
+            result["status_changes"] = [{"to": e["to_status"], "at": self.local(e["at"])}
+                                        for e in raw["timeline"]
+                                        if e["type"] == "STATUS_CHANGED" and e.get("to_status")]
         # The first ones in full; past MAX_ALERTS one sample each, to keep the answer short.
         result["alerts"] = [self._alert(a, incident_id, samples=MAX_SAMPLES if n < MAX_ALERTS else 1)
                             for n, a in enumerate(alerts[:max_alerts])]
@@ -170,17 +190,19 @@ class ChatTools:
         names = list(dict.fromkeys([*incident.get("subjects", []), *incident.get("services", [])]))
         return [n for n in names if kinds.get(n, "service") == "service"][:LOG_SERVICES]
 
-    async def _service_logs(self, service: str, start: datetime, end: datetime) -> dict:
+    async def _service_logs(self, service: str, start: datetime, end: datetime, unavailable: list[str]) -> dict:
         """What a service logged around an incident: each kind of event with its count, and its latest warnings and
         errors in full (citable once shaped). An empty list of errors is a finding too: the service itself reported
         nothing."""
         counts, errors = await asyncio.gather(
-            asyncio.to_thread(self._core.log_counts, start=start, end=end, service=service, limit=MAX_LOG_KINDS),
+            optional_read(asyncio.to_thread(self._core.log_counts, start=start, end=end, service=service,
+                                            limit=MAX_LOG_KINDS), f"{service} 日志统计", unavailable),
             # WARN lines come out as low, ERROR as medium (stream-processor's parsers): warnings are wanted too.
-            asyncio.to_thread(self._core.logs, start=start, end=end, service=service, min_severity="low",
-                              limit=MAX_LOG_ERRORS))
+            optional_read(asyncio.to_thread(self._core.logs, start=start, end=end, service=service,
+                                            min_severity="low", limit=MAX_LOG_ERRORS),
+                          f"{service} 警告和错误日志", unavailable))
         return {"events": [{"event_type": c["key"], "count": c["count"], "severity": c["severity"],
-                            "example": (c.get("example") or "")[:150]} for c in counts],
+                            "example": (c.get("example") or "")[:150]} for c in counts] if counts is not None else None,
                 "errors": errors}
 
     def _line(self, line: dict, incident_id: str | None) -> dict:
