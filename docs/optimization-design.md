@@ -66,7 +66,7 @@ JSON 和嵌套字段按字段名递归处理，自由文本按模式处理。ser
 
 ## 迁移和发布
 
-每个阶段独立提交并运行对应测试。Kafka Streams 拓扑变更使用同一个 application ID 恢复原有 state stores 和 repartition topic，禁止新旧两个 application 同时写入 alerts。升级前保留 logs.raw、logs.normalized、state store changelog 和明确的消费 offset。如果无法恢复旧状态，必须在维护窗口从 raw offset 重放，并隔离旧告警输出。
+Kafka Streams 拓扑变更前记录各源和内部 topic 的消费位置，保留日志和 changelog，先在隔离环境验证状态恢复和告警。新旧实例的告警输出应隔离。恢复 baseline 源的特殊迁移边界见 [项目设计 §8.3](project-design.md#83-规则检测)。
 
 不在本地优化中修改生产环境配置、删除历史数据或绕过鉴权。
 
@@ -102,6 +102,15 @@ JSON 和嵌套字段按字段名递归处理，自由文本按模式处理。ser
 阶段二仍待在真实 Kafka 环境执行：consumer lag、state store restore 时间、repartition 积压、进程重启后的重复告警验证，以及 raw 到首条告警的端到端延迟观测。当前 Docker provider 不可用时不能把这些环境验证写成已完成。
 
 阶段三的规则审批、访问控制、多模型评测和独立人工复核仍属于后续范围。
+
+## 告警分区修复与精确查询
+
+- Baseline 恢复从按服务分区的 `logs.normalized` 读取。源端时间提取驱动分钟结算。规则检测仍直接使用 raw 的解析结果，并按 fingerprint repartition。
+- 对明确指定 Incident、服务及规则的告警计数，直接读取告警记录的 `count` 和样本。首末告警时间按实际告警记录计算。最近 1–24 小时服务范围查询由 core-service 对整个半开时间窗口聚合，按上报服务和依赖字段返回首末时间及告警 ID，覆盖前 50 条之外的记录。
+- 固定语料回放覆盖 `bounded-alerts`、`payment-time` 和 `status-services`，均通过正常对话入口验证告警事实、可解析引用和零模型调用。原预取评测衡量的是当时的模型路径，结果作为历史记录保留。
+- Baseline 状态包含未结算分钟。拓扑测试使用已有状态创建新的处理实例，分别验证恢复后继续计数，以及其他服务推进流时间后结算已沉寂的服务。真实 Kafka 的 offset 提交、changelog 恢复和已有状态迁移仍需集成验证。
+- Agent 的日常上下文读取使用有上限的 SQL 查询，只取角色和正文。跨会话经验先匹配组件和审批状态，再应用条数上限。历史摘要策略保留原有语义。
+- 本地通过 225 项 Agent 测试及 90 项流处理单元测试，core-service 集成测试已编译。跨 raw 分区和完整窗口汇总的容器集成验证需要可用的 Docker daemon。
 
 ## Agent 记忆结构评估
 

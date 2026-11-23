@@ -171,6 +171,15 @@ class ChatStore:
                                     (session_id, after_seq)).fetchall()
         return [_message(r) for r in rows]
 
+    def recent_context(self, session_id: str, limit: int) -> list[dict]:
+        if limit <= 0:
+            return []
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT role, content FROM message WHERE session_id = ? AND status <> 'failed' "
+                "ORDER BY seq DESC LIMIT ?", (session_id, limit)).fetchall()
+        return [dict(row) for row in reversed(rows)]
+
     def add_message(self, session_id: str, role: str, content: str, status: str = "completed",
                     trace: dict | None = None, message_id: str | None = None) -> dict:
         now = _now()
@@ -344,6 +353,16 @@ class ChatStore:
                 "WHERE memory_id = ? AND status = 'candidate' AND version = ?",
                 (to_status, _now(), memory_id, version)).rowcount == 1
 
+    def relevant_memories(self, components: set[str], limit: int) -> list[dict]:
+        if limit <= 0 or not components:
+            return []
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT m.* FROM memory m WHERE m.status = 'approved' AND EXISTS ("
+                "SELECT 1 FROM json_each(m.components) c WHERE c.value IN (SELECT value FROM json_each(?))) "
+                "ORDER BY m.created_at DESC, m.memory_id DESC LIMIT ?", (_json(sorted(components)), limit)).fetchall()
+        return [_memory(row) for row in rows]
+
     def close(self) -> None:
         with self._lock:
             self._db.close()
@@ -359,8 +378,7 @@ class Memory:
         self._summarize_after = summarize_after
 
     def recall(self, session: dict) -> dict:
-        messages = [m for m in self._store.messages(session["session_id"]) if m["status"] != "failed"]
-        recent = messages[-2 * self.turns:] if self.turns else []
+        recent = self._store.recent_context(session["session_id"], 2 * self.turns)
         return {"summary": session.get("summary"), "focus": session.get("focus") or {},
                 "history": [{"role": m["role"], "content": _clip(m["content"])} for m in recent if m["content"]]}
 

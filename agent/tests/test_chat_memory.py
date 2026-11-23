@@ -6,7 +6,33 @@ import pytest
 
 from chat_support import ChatCore, Script, ScriptedStreamingModel, collect
 from ops_agent.chat.agent import ChatAgent
-from ops_agent.chat.memory import ChatStore
+from ops_agent.chat.memory import ChatStore, Memory
+
+
+def test_long_session_recall_reads_only_the_recent_prompt_fields(store, monkeypatch):
+    session = store.create_session()
+    session_id = session["session_id"]
+    for i in range(240):
+        store.add_message(session_id, "assistant", str(i), trace={"payload": "x" * 1000})
+    store.add_message(session_id, "assistant", "failed", status="failed")
+    monkeypatch.setattr(store, "messages", lambda *_: pytest.fail("recall must not load message traces"))
+    assert Memory(store, turns=2).recall(session)["history"] == [
+        {"role": "assistant", "content": str(i)} for i in range(236, 240)]
+
+
+def test_approved_memory_is_filtered_before_limit(store):
+    def add(memory_id, component, at, approve=True):
+        store.add_memory({"memory_id": memory_id, "text": memory_id, "components": [component],
+                          "evidence": [], "flags": [], "source_session": "session",
+                          "source_message": "message", "created_at": at})
+        if approve:
+            assert store.review_memory(memory_id, 1, "approved")
+
+    add("older-match", "payment", "2026-11-01T00:00:00Z")
+    for i in range(205):
+        add(f"unrelated-{i}", "orders", "2026-11-02T00:00:00Z")
+    add("newer-candidate", "payment", "2026-11-03T00:00:00Z", approve=False)
+    assert [m["memory_id"] for m in store.relevant_memories({"payment"}, 5)] == ["older-match"]
 
 
 @pytest.fixture

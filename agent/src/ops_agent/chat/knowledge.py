@@ -82,9 +82,7 @@ class Knowledge:
 
     def relevant(self, components: set[str], limit: int = RELEVANT) -> list[dict]:
         """Approved memories about any of these components, the newest first. Candidates never."""
-        if not components:
-            return []
-        return [m for m in self._store.memories("approved", limit=200) if set(m["components"]) & components][:limit]
+        return self._store.relevant_memories(components, limit)
 
     def review(self, memory_id: str, version: int, approve: bool) -> dict | None:
         """None: no such memory. Unchanged when it is not a candidate at that version any more."""
