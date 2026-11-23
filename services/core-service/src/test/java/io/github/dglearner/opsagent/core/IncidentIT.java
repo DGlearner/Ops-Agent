@@ -5,7 +5,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.github.dglearner.opsagent.contracts.Alert;
 import io.github.dglearner.opsagent.contracts.Severity;
 import java.net.http.HttpResponse;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -16,6 +19,27 @@ import tools.jackson.databind.JsonNode;
  * database is shared; incidents are looked up by their opening time.
  */
 class IncidentIT extends CoreTestSupport {
+
+    @Test
+    void pagesRecentIncidentsByLastAlertEvenWhenOpenedDaysEarlier() throws Exception {
+        Instant from = Instant.parse("2027-06-01T10:00:00Z");
+        UUID older = UUID.randomUUID();
+        UUID first = UUID.randomUUID();
+        for (UUID id : List.of(older, first)) {
+            Instant activity = from.plusSeconds(id.equals(first) ? 30 : 5);
+            jdbc.sql("""
+                    INSERT INTO incidents (id, title, status, severity, opened_at, last_alert_at)
+                    VALUES (?, 'recent activity test', 'closed', 'high', ?, ?)
+                    """).param(id).param(from.minusSeconds(5 * 86400).atOffset(ZoneOffset.UTC))
+                    .param(activity.atOffset(ZoneOffset.UTC)).update();
+        }
+        String path = "/api/v1/incidents/recent?from=" + from + "&to=" + from.plusSeconds(60) + "&limit=1";
+        JsonNode page = getJson(path);
+        assertThat(page.path("items").path(0).path("incident_id").asString()).isEqualTo(first.toString());
+        JsonNode next = getJson(path + "&cursor=" +
+                URLEncoder.encode(page.path("next_cursor").asString(), StandardCharsets.UTF_8));
+        assertThat(next.path("items").path(0).path("incident_id").asString()).isEqualTo(older.toString());
+    }
 
     @Test
     void theAlertsOfAMysqlOutageMakeOneIncidentWithItsHistory() throws Exception {

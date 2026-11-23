@@ -29,7 +29,6 @@ LOG_MARGIN = timedelta(minutes=2)
 MAX_LOG_KINDS = 8
 MAX_LOG_ERRORS = 5
 MAX_RESULT_CHARS = 12_000
-SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 
 
 @dataclass(frozen=True)
@@ -59,17 +58,24 @@ class ChatTools:
 
     async def recent_incidents(self, minutes: int, services: tuple[str, ...] = (), status: str | None = None,
                                limit: int = 10) -> list[dict]:
-        """Incidents with an alert in the last minutes, the latest alert first, then the more severe. Incidents
-        stay open until someone closes them, so it is the last alert that counts, not the opening."""
-        since = self.now - timedelta(minutes=minutes)
-        rows = await asyncio.to_thread(self._core.incidents, start=since - timedelta(days=1),
-                                       end=self.now + timedelta(minutes=1), status=status, limit=100)
-        rows = [i for i in rows if parse_time(i["last_alert_at"]) >= since]
-        if services:
-            rows = [i for i in rows if set(services) & _involved(i)]
-        rows.sort(key=lambda i: (i["last_alert_at"][:16], SEVERITY_RANK.get(i["severity"], 0), i["last_alert_at"]),
-                  reverse=True)
-        return rows[:limit]
+        """Get the latest active-in-window incidents, including those opened before the window."""
+        end = self.now.astimezone(timezone.utc)
+        since = end - timedelta(minutes=minutes)
+        relevant: list[dict] = []
+        wanted = set(services)
+        cursor = None
+        while len(relevant) < limit:
+            page = await asyncio.to_thread(
+                self._core.recent_incidents_page, start=since, end=end + timedelta(minutes=1), status=status,
+                limit=100 if wanted else limit, cursor=cursor)
+            relevant.extend(i for i in page["items"] if not wanted or wanted & _involved(i))
+            next_cursor = page.get("next_cursor")
+            if not next_cursor:
+                break
+            if next_cursor == cursor:
+                raise CoreApiError("Core repeated the incident activity cursor")
+            cursor = next_cursor
+        return relevant[:limit]
 
     async def recent_alerts(self, minutes: int, service: str | None = None, rule_id: str | None = None,
                             limit: int = 15) -> list[dict]:

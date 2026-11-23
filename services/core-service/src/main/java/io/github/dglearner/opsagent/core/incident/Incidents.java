@@ -84,6 +84,36 @@ public class Incidents {
                 more ? page.getLast().getId().toString() : null);
     }
 
+    public IncidentPage recent(Instant from, Instant to, IncidentStatus status, int limit, String cursor) {
+        var query = Wrappers.<IncidentRecord>lambdaQuery()
+                .ge(IncidentRecord::getLastAlertAt, utc(from))
+                .lt(IncidentRecord::getLastAlertAt, utc(to));
+        if (status != null) {
+            query.eq(IncidentRecord::getStatus, status.wire());
+        }
+        if (cursor != null) {
+            String[] position = cursor.split("\\|", -1);
+            try {
+                if (position.length != 2) {
+                    throw new IllegalArgumentException();
+                }
+                OffsetDateTime time = utc(Instant.parse(position[0]));
+                UUID id = UUID.fromString(position[1]);
+                query.and(q -> q.lt(IncidentRecord::getLastAlertAt, time)
+                        .or(tie -> tie.eq(IncidentRecord::getLastAlertAt, time).lt(IncidentRecord::getId, id)));
+            } catch (java.time.DateTimeException | IllegalArgumentException e) {
+                throw new ApiProblem(HttpStatus.BAD_REQUEST, "INVALID_CURSOR", "Invalid recent incident cursor");
+            }
+        }
+        query.orderByDesc(IncidentRecord::getLastAlertAt, IncidentRecord::getId).last("LIMIT " + (limit + 1));
+        List<IncidentRecord> rows = mapper.selectList(query);
+        boolean more = rows.size() > limit;
+        List<IncidentRecord> page = more ? rows.subList(0, limit) : rows;
+        IncidentRecord last = more ? page.getLast() : null;
+        return new IncidentPage(page.stream().map(this::view).toList(),
+                last == null ? null : last.getLastAlertAt().toInstant() + "|" + last.getId());
+    }
+
     /**
      * Active incidents whose latest alert arrived between {@code from} and {@code to}: those that stopped growing and
      * can be looked at as a whole.

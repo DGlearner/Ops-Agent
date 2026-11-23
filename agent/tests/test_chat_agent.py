@@ -1,5 +1,7 @@
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -7,6 +9,7 @@ from chat_support import (DB_ALERT, MYSQL_INCIDENT, ChatCore, Script, ScriptedSt
 from ops_agent.chat.agent import ChatAgent
 from ops_agent.chat.evidence import RefTable
 from ops_agent.chat.memory import ChatStore
+from ops_agent.chat.tools import ChatTools
 
 
 @pytest.fixture
@@ -28,6 +31,27 @@ def agent(core, store, model=None, **kw) -> ChatAgent:
 def steps(events) -> list[tuple[str, str, str]]:
     """The finished steps: kind, title, status."""
     return [(d["kind"], d["title"], d["status"]) for d in of(events, "step") if d["status"] != "running"]
+
+
+async def test_recent_incidents_finds_an_old_incident_after_unrelated_pages(core):
+    now = datetime.now(timezone.utc)
+    old = core.incidents[MYSQL_INCIDENT]
+    old["opened_at"] = (now - timedelta(days=5)).isoformat()
+    old["last_alert_at"] = (now - timedelta(seconds=40)).isoformat()
+    for n in range(101):
+        incident_id = f"0199f001-0000-7000-8000-{n:012x}"
+        core.incidents[incident_id] = {
+            **old, "incident_id": incident_id, "last_alert_at": (now - timedelta(seconds=10)).isoformat(),
+            "services": ["inventory"], "subjects": ["inventory"], "shared_dependencies": [],
+        }
+    api = core.api()
+    try:
+        tools = ChatTools(api, RefTable(), now, ZoneInfo("UTC"))
+        results = await tools.recent_incidents(1, ("shop-mysql",))
+    finally:
+        api.close()
+    assert [item["incident_id"] for item in results] == [MYSQL_INCIDENT]
+    assert len([r for r in core.requests if r.url.path == "/api/v1/incidents/recent"]) == 2
 
 
 async def test_without_a_model_the_answer_is_the_rules_attribution_with_refs(core, store):

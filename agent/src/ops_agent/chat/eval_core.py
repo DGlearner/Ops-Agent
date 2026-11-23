@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 
 from ..core_api import CoreApi, CoreWriter
+from .prefetch_data import recent_incident_page
 
 TOPOLOGY = {"nodes": [{"name": "order-service", "kind": "service", "description": "下单"},
                       {"name": "inventory-service", "kind": "service", "description": "库存"},
@@ -150,6 +151,8 @@ class EvalCore:
         path, params = request.url.path, request.url.params
         if path == "/api/v1/topology":
             return httpx.Response(200, json=TOPOLOGY)
+        if path == "/api/v1/incidents/recent":
+            return httpx.Response(200, json=recent_incident_page(self.incidents.values(), dict(request.url.params)))
         if path == "/api/v1/incidents":
             rows = sorted(self.incidents.values(), key=lambda i: i["opened_at"], reverse=True)
             return httpx.Response(200, json={"items": copy.deepcopy(rows)})

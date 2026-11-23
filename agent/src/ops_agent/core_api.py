@@ -38,6 +38,11 @@ class CoreApi:
     def alert_service_ranges(self, *, start: datetime, end: datetime) -> list[dict]:
         return self._get("/api/v1/alerts/service-ranges", {"from": _iso(start), "to": _iso(end)})
 
+    def recent_incidents_page(self, *, start: datetime, end: datetime, status: str | None = None,
+                              limit: int = 20, cursor: str | None = None) -> dict:
+        return self._get("/api/v1/incidents/recent", {"from": _iso(start), "to": _iso(end), "status": status,
+                                                     "limit": limit, "cursor": cursor})
+
     def incidents(self, *, start: datetime, end: datetime, service: str | None = None, status: str | None = None,
                   limit: int = 20) -> list[dict]:
         """Incidents opened in [start, end), newest first."""

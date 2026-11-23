@@ -61,6 +61,25 @@ def capture(url: str, out: Path, hours: int = 22) -> dict:
     return data
 
 
+def recent_incident_page(incidents, params: dict) -> dict:
+    """Match the core-service activity endpoint in local replays."""
+    def key(row):
+        return parse_time(row["last_alert_at"]), row["incident_id"]
+
+    start, end = parse_time(params["from"]), parse_time(params["to"])
+    cursor = params.get("cursor")
+    after = None
+    if cursor:
+        timestamp, incident_id = cursor.split("|")
+        after = parse_time(timestamp), incident_id
+    rows = sorted((i for i in incidents if start <= key(i)[0] < end
+                   and (not params.get("status") or i["status"] == params["status"])
+                   and (after is None or key(i) < after)), key=key, reverse=True)
+    limit = int(params.get("limit", 20))
+    last = rows[limit - 1] if len(rows) > limit else None
+    return {"items": rows[:limit], "next_cursor": f"{last['last_alert_at']}|{last['incident_id']}" if last else None}
+
+
 class SnapshotCore:
     """CoreApi-compatible read adapter over a full bounded capture. All requests are GET-only."""
     def __init__(self, data: dict):
@@ -81,6 +100,8 @@ class SnapshotCore:
                     not q.get("to") or t < parse_time(q["to"]))
         if p == "/api/v1/topology":
             return httpx.Response(200, json=d["topology"])
+        if p == "/api/v1/incidents/recent":
+            return httpx.Response(200, json=recent_incident_page(d["incidents"], dict(q)))
         if p == "/api/v1/incidents":
             rows = [i for i in d["incidents"] if within(i["opened_at"])
                     and (not q.get("status") or i["status"] == q["status"])

@@ -52,6 +52,16 @@ class IncidentController {
                 "INCIDENT_NOT_FOUND", "No incident " + incidentId));
     }
 
+    @GetMapping("/recent")
+    IncidentPage recent(@RequestParam Instant from, @RequestParam Instant to,
+            @RequestParam(required = false) String status, @RequestParam(defaultValue = "50") int limit,
+            @RequestParam(required = false) String cursor) {
+        if (limit < 1 || limit > 200 || !from.isBefore(to)) {
+            throw new ApiProblem(HttpStatus.BAD_REQUEST, "VALIDATION_FAILED", "Require from < to and limit from 1 to 200");
+        }
+        return incidents.recent(from, to, status == null ? null : status(status), limit, cursor);
+    }
+
     @GetMapping("/{incidentId}/alerts")
     List<AlertView> alerts(@PathVariable UUID incidentId) {
         return incidents.alerts(incidentId);

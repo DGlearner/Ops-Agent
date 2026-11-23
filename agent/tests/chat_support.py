@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 
 from ops_agent.chat.llm import Turn
+from ops_agent.chat.prefetch_data import recent_incident_page
 from ops_agent.core_api import CoreApi, CoreWriter
 from ops_agent.llm import ToolCall
 
@@ -154,6 +155,8 @@ class ChatCore:
         path = request.url.path
         if path == "/api/v1/topology":
             return httpx.Response(200, json=TOPOLOGY)
+        if path == "/api/v1/incidents/recent":
+            return httpx.Response(200, json=recent_incident_page(self.incidents.values(), dict(request.url.params)))
         if path == "/api/v1/incidents":
             return httpx.Response(200, json={"items": sorted(copy.deepcopy(list(self.incidents.values())),
                                                              key=lambda i: i["opened_at"], reverse=True)})
