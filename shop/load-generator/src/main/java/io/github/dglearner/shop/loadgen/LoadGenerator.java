@@ -22,8 +22,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Collectors;
+import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.MissingNode;
 
 /**
  * Places orders at a steady rate, repeats some of them with the same Idempotency-Key, optionally injects a fault
@@ -70,7 +72,8 @@ public final class LoadGenerator {
     private final AtomicLong firstOutOfStockAt = new AtomicLong(Long.MAX_VALUE);
     /** The flash sale opened for a --seckill run. */
     private volatile String saleId;
-    /** How long after sending stopped every order had its outcome, for a --seckill run: the queue's backlog. */
+    /** Time to observe an empty sale backlog vs. time to finish fetching each individual outcome. */
+    private long saleSettledAfterMillis = -1;
     private volatile long drainedAfterMillis = -1;
 
     private LoadGenerator(Options options) {
@@ -97,14 +100,32 @@ public final class LoadGenerator {
                 ? 0 : 1);
     }
 
-    private boolean run() throws Exception {
-        List<String> skus = client.productSkus();
-        long seed = options.seed().orElse(ThreadLocalRandom.current().nextLong());
-        OrderMix mix = new OrderMix(skus, options, new Random(seed));
+    private boolean prepare() {
         if (options.stock().isPresent() && !prepareStock(options.flashSale(), options.stock().getAsInt())) {
             return false;
         }
         if (options.isSeckill() && !openSale(options.seckill(), options.stock().getAsInt())) {
+            return false;
+        }
+        return true;
+    }
+
+    private Map<String, Object> startReport(long seed) {
+        Map<String, Object> report = new LinkedHashMap<>();
+        report.put("run_id", runId);
+        report.put("started_at", Instant.now().toString());
+        report.put("seed", seed);
+        report.put("rate", options.rate());
+        report.put("environment", RunEnvironment.describe(options));
+        report.put("config", options.describe());
+        return report;
+    }
+
+    private boolean run() throws Exception {
+        List<String> skus = client.productSkus();
+        long seed = options.seed().orElse(ThreadLocalRandom.current().nextLong());
+        OrderMix mix = new OrderMix(skus, options, new Random(seed));
+        if (!prepare()) {
             return false;
         }
         Map<String, ShopClient.StockRow> before = options.verify() || options.isFlashSale() ? client.stock() : Map.of();
@@ -113,13 +134,7 @@ public final class LoadGenerator {
                 options.isSeckill() ? ", flash sale " + saleId + " of " + options.seckill() + " through Redis"
                         : options.isFlashSale() ? ", flash sale of " + options.flashSale() : "");
 
-        Map<String, Object> report = new LinkedHashMap<>();
-        report.put("run_id", runId);
-        report.put("started_at", Instant.now().toString());
-        report.put("seed", seed);
-        report.put("rate", options.rate());
-        report.put("environment", RunEnvironment.describe(options));
-        report.put("config", options.describe());
+        Map<String, Object> report = startReport(seed);
         Map<String, Long> locksBefore = RunEnvironment.rowLocks(options.mysqlContainer());
         ResourceSampler sampler = new ResourceSampler(client, List.of("order", "inventory", "payment"));
         Map<String, Object> resources;
@@ -152,13 +167,18 @@ public final class LoadGenerator {
             report.put("scenario", scenario.report());
         }
 
+        return finish(before, report, resources, locksBefore, scenario == null || scenario.ok());
+    }
+
+    private boolean finish(Map<String, ShopClient.StockRow> before, Map<String, Object> report,
+            Map<String, Object> resources, Map<String, Long> locksBefore, boolean driverOk) throws Exception {
         long deadline = System.nanoTime() + options.settleTimeout().toNanos();
         long settleFrom = System.nanoTime();
         settle(deadline);
         if (orders.values().stream().allMatch(Tracked::isFinal) && unanswered.isEmpty()) {
             drainedAfterMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - settleFrom);
         }
-        boolean ok = summarize(before, report, deadline) && (scenario == null || scenario.ok());
+        boolean ok = summarize(before, report, deadline) && driverOk;
         printResources(resources);
         report.put("mysql_row_locks", rowLocksDuring(locksBefore));
         report.put("backlog_at_end", backlogAtEnd());
@@ -172,6 +192,113 @@ public final class LoadGenerator {
             System.out.println("report: " + options.report().toAbsolutePath());
         }
         return ok;
+    }
+
+    /**
+     * Adapter for shop/jmeter/flash-sale.jmx. JMeter owns scheduling, HTTP and timing. Only setup, response
+     * accounting and the final consistency checks are shared with the command-line driver.
+     */
+    public static final class JMeterSale {
+        public record Buyer(String user, String token, String previousOrder) {}
+
+        private final LoadGenerator run;
+        private final Map<String, ShopClient.StockRow> before;
+        private final Map<String, Object> report;
+        private final Map<String, Long> locks;
+        private final ResourceSampler sampler;
+        private final Random random;
+        private final AtomicLong sequence = new AtomicLong();
+        private final AtomicLong first = new AtomicLong(Long.MAX_VALUE);
+        private final AtomicLong last = new AtomicLong();
+        private final ThreadLocal<Buyer> replay = new ThreadLocal<>();
+
+        public JMeterSale(String... args) {
+            Options options = Options.parse(args);
+            if (!options.isSeckill() || !options.verify() || options.report() == null) {
+                throw new IllegalArgumentException("JMeter requires --seckill, --stock and --report with verification");
+            }
+            long seed = options.seed().orElse(1221);
+            random = new Random(seed);
+            run = new LoadGenerator(options);
+            if (!run.prepare()) {
+                throw new IllegalStateException("Could not prepare the test sale");
+            }
+            before = run.client.stock();
+            report = run.startReport(seed);
+            locks = RunEnvironment.rowLocks(options.mysqlContainer());
+            sampler = new ResourceSampler(run.client, List.of("order", "inventory", "payment"));
+            run.sendingStartedAt = System.nanoTime();
+            sampler.start();
+        }
+
+        public String saleId() {
+            return run.saleId;
+        }
+
+        /** A duplicate uses this thread's previous accepted buyer and must receive the same order id. */
+        public Buyer next() {
+            Buyer repeat = replay.get();
+            if (repeat != null) {
+                replay.remove();
+                return repeat;
+            }
+            String token = random.nextDouble() < run.options.declineRate() ? "tok_declined" : "tok_ok";
+            return new Buyer("jm-" + run.runId + "-" + sequence.incrementAndGet(), token, null);
+        }
+
+        public String record(Buyer buyer, String code, String body, long started, long ended) {
+            first.accumulateAndGet(started, Math::min);
+            last.accumulateAndGet(ended, Math::max);
+            ShopClient.Response response;
+            try {
+                response = new ShopClient.Response(Integer.parseInt(code), run.json.readTree(body), "",
+                        ended - started, null);
+            } catch (NumberFormatException | JacksonException e) {
+                response = new ShopClient.Response(0, MissingNode.getInstance(), "", ended - started, "invalid response");
+            }
+            boolean original = buyer.previousOrder() == null;
+            String label = response.saleLabel(run.saleId, buyer.user(), buyer.previousOrder());
+            Stats stats = run.stats;
+            (original ? stats.orders : stats.duplicatesSent).increment();
+            stats.response(response, original);
+            if (label.equals("ERROR")) {
+                stats.unexpected.increment();
+                if (!original) {
+                    stats.duplicatesWrong.increment();
+                }
+                stats.failure(buyer.user() + ": unexpected response " + code);
+                return label;
+            }
+            if (!original) {
+                stats.duplicatesSameOrder.increment();
+            } else if (response.status() == 202 && buyer.token().equals("tok_ok")
+                    && random.nextDouble() < run.options.duplicateRate()) {
+                replay.set(new Buyer(buyer.user(), buyer.token(), response.orderId()));
+            }
+            var request = new OrderMix.OrderRequest(buyer.user(),
+                    List.of(new OrderMix.Line(run.options.seckill(), 1)), buyer.token());
+            run.track(response, request, buyer.user());
+            return label;
+        }
+
+        public boolean finish() throws Exception {
+            Map<String, Object> resources = sampler.stop();
+            run.duplicateSender.close();
+            long originals = run.stats.orders.sum();
+            long samples = originals + run.stats.duplicatesSent.sum();
+            double seconds = samples == 0 ? 0 : Math.max(1, last.get() - first.get()) / 1000.0;
+            report.put("engine", "jmeter");
+            report.put("sending_s", seconds);
+            report.put("sending_ended_at", Instant.ofEpochMilli(last.get()).toString());
+            report.put("actual_rate", samples == 0 ? 0 : originals / seconds);
+            report.put("samples_per_second", samples == 0 ? 0 : samples / seconds);
+            report.put("resources", resources);
+            long accepted = run.stats.statusCounts().getOrDefault(202, 0L);
+            if (accepted == 0 || accepted != run.orders.size()) {
+                run.stats.failure("Expected a distinct order for each 202 and at least one accepted order");
+            }
+            return run.finish(before, report, resources, locks, run.stats.failureCount() == 0);
+        }
     }
 
     /** Ticks at the target rate; when {@code concurrency} requests are already in flight the tick is skipped. */
@@ -237,6 +364,17 @@ public final class LoadGenerator {
     private void track(ShopClient.Response response, OrderMix.OrderRequest request, String key) {
         int status = response.status();
         String orderId = response.orderId();
+        if (status == 429) {
+            if (options.isSeckill() && response.flashSaleBusy()) {
+                unanswered.remove(key);
+                stats.backpressured.increment();
+            } else {
+                stats.unexpected.increment();
+                stats.failure(key + ": unexpected HTTP 429 " + response.body().path("code").asString()
+                        + traceSuffix(response));
+            }
+            return;
+        }
         if (options.isSeckill() && status == 409 && "SOLD_OUT".equals(response.body().path("code").asString())) {
             // A business outcome, not a failure: the sale turned the buyer away without creating an order.
             unanswered.remove(key);
@@ -308,7 +446,8 @@ public final class LoadGenerator {
             for (Unanswered u : List.copyOf(unanswered.values())) {
                 ShopClient.Response response = send(u.key(), u.request());
                 stats.retries.increment();
-                if (!response.orderId().isEmpty()) {
+                if (!response.orderId().isEmpty() || options.isSeckill() && (response.flashSaleBusy()
+                        || response.status() == 409 && "SOLD_OUT".equals(response.body().path("code").asString()))) {
                     track(response, u.request(), u.key());
                 }
             }
@@ -337,7 +476,12 @@ public final class LoadGenerator {
         System.out.printf("orders: %d sent (%d ticks skipped at the concurrency limit), %d duplicates, "
                         + "%d retries of unanswered requests%n", stats.orders.sum(), stats.skippedTicks.sum(),
                 stats.duplicatesSent.sum(), stats.retries.sum());
-        System.out.printf("rate: %s orders/s sent, %.1f planned%n", report.get("actual_rate"), options.rate());
+        if (report.containsKey("samples_per_second")) {
+            System.out.printf("rate: %.1f requests/s including replays, %.1f planned%n",
+                    report.get("samples_per_second"), options.rate());
+        } else {
+            System.out.printf("rate: %s orders/s sent, %.1f planned%n", report.get("actual_rate"), options.rate());
+        }
         System.out.println("http: " + stats.statusCounts().entrySet().stream()
                 .map(e -> (e.getKey() == 0 ? "network-error" : e.getKey()) + "x" + e.getValue())
                 .collect(Collectors.joining(" ")));
@@ -504,11 +648,14 @@ public final class LoadGenerator {
         sale.put("first_out_of_stock_after_ms", soldOutAfter);
         sale.put("available_at_end", after.available());
         if (options.isSeckill()) {
-            System.out.printf("  through Redis: sale %s, %d buyers accepted, %d units unsold, all orders final %s%n",
-                    saleId, orders.size(), atStart - paid,
+            System.out.printf("  through Redis: sale %s, %d orders accepted, %d requests backpressured, "
+                            + "%d units unsold, all orders verified %s%n",
+                    saleId, orders.size(), stats.backpressured.sum(), atStart - paid,
                     drainedAfterMillis < 0 ? "not reached" : drainedAfterMillis + " ms after sending stopped");
             sale.put("sale_id", saleId);
             sale.put("accepted", orders.size());
+            sale.put("backpressured_requests", stats.backpressured.sum());
+            sale.put("sale_settled_after_ms", saleSettledAfterMillis < 0 ? null : saleSettledAfterMillis);
             sale.put("unsold", atStart - paid);
             sale.put("drained_after_ms", drainedAfterMillis < 0 ? null : drainedAfterMillis);
         }
@@ -521,12 +668,17 @@ public final class LoadGenerator {
      * the service that is placing them, and slow it down.
      */
     private void awaitQueueDrained(long deadline) {
+        long start = System.nanoTime();
         while (System.nanoTime() < deadline) {
             JsonNode report = client.admin("order", "GET", "/actuator/flashsales/" + saleId, null).body();
             JsonNode byStatus = report.path("orders");
             boolean placing = byStatus.has("CREATED") || byStatus.has("STOCK_RESERVED")
                     || byStatus.has("PAYMENT_UNKNOWN");
             if (report.path("queued").asLong(-1) == 0 && !placing) {
+                if (unanswered.isEmpty() && report.path("returns_pending").asLong(-1) == 0
+                        && report.path("consistent").asBoolean()) {
+                    saleSettledAfterMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                }
                 return;
             }
             LockSupport.parkNanos(TimeUnit.SECONDS.toNanos(1));

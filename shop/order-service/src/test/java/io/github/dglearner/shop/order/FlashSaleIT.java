@@ -1,8 +1,11 @@
 package io.github.dglearner.shop.order;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.atMostOnce;
+import static org.mockito.Mockito.verify;
 
 import io.github.dglearner.shop.order.StubServer.Reply;
+import io.github.dglearner.shop.order.flashsale.FlashSaleRepository;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -17,16 +20,23 @@ import org.awaitility.core.ThrowingRunnable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import tools.jackson.databind.JsonNode;
 
 /**
  * Flash sales end to end (docs/shop-design.md §16): buyers go through Redis, the queue's consumers place the orders
  * against the inventory and payment stubs, and the reconciliation report agrees with what happened.
  */
+@DirtiesContext
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "management.server.port=0",
+        "shop.order.inventory.read-timeout=500ms",
         "shop.order.recovery.enabled=false"})
 class FlashSaleIT extends OrderTestSupport {
+
+    @MockitoSpyBean
+    FlashSaleRepository sales;
 
     @BeforeEach
     void declineTheDeclinedToken() {
@@ -62,6 +72,8 @@ class FlashSaleIT extends OrderTestSupport {
             }
         });
         assertThat(INVENTORY.received("POST", RESERVE)).hasSize(5);
+        // One immutable sale lookup shared by the HTTP path and all consumers within the cache TTL.
+        verify(sales, atMostOnce()).find(sale);
 
         JsonNode report = reconcile(sale);
         assertThat(report.path("consistent").asBoolean()).as(report.toString()).isTrue();
@@ -87,6 +99,54 @@ class FlashSaleIT extends OrderTestSupport {
         eventually(() -> assertThat(status(sale, orderId)).isEqualTo("PAID"));
         assertThat(json.readTree(buy(sale, "u-1", "tok_ok").body()).path("status").asString()).isEqualTo("PAID");
         assertThat(reconcile(sale).path("redis").path("units_left").asLong()).isEqualTo(2);
+    }
+
+    @Test
+    void aLostReservationResponseCanBeVerifiedWithoutReservingTwice() throws Exception {
+        String sale = createSale(1);
+        INVENTORY.on("POST", RESERVE, r -> Reply.json(201, "{}").after(Duration.ofMillis(1200)));
+        INVENTORY.on("GET", RESERVE + "/[^/]+", r -> Reply.json(200, """
+                {"order_id":"%s","status":"RESERVED","items":[{"sku":"SKU-2001","quantity":1}]}
+                """.formatted(r.path().substring(r.path().lastIndexOf('/') + 1))));
+        String id = json.readTree(buy(sale, "delayed", "tok_ok").body()).path("order_id").asString();
+        eventually(() -> assertThat(status(sale, id)).isIn("PAID", "CANCELLED"));
+        assertThat(status(sale, id)).isEqualTo("PAID");
+        assertThat(INVENTORY.received("POST", RESERVE)).hasSize(1);
+        assertThat(INVENTORY.received("GET", RESERVE + "/" + id)).hasSize(1);
+        assertThat(INVENTORY.received("POST", RELEASE)).isEmpty();
+        assertThat(PAYMENT.received("POST", CHARGE)).hasSize(1);
+    }
+
+    @Test
+    void aTimedOutReservationWithMismatchedItemsIsNotCharged() throws Exception {
+        String sale = createSale(1);
+        INVENTORY.on("POST", RESERVE, r -> Reply.json(201, "{}").after(Duration.ofMillis(1200)));
+        INVENTORY.on("GET", RESERVE + "/[^/]+", r -> Reply.json(200, """
+                {"order_id":"%s","status":"RESERVED","items":[{"sku":"SKU-2001","quantity":2}]}
+                """.formatted(r.path().substring(r.path().lastIndexOf('/') + 1))));
+        String id = json.readTree(buy(sale, "mismatch", "tok_ok").body()).path("order_id").asString();
+        eventually(() -> assertThat(status(sale, id)).isEqualTo("CANCELLED"));
+        assertThat(INVENTORY.received("GET", RESERVE + "/" + id)).hasSize(1);
+        eventually(() -> assertThat(INVENTORY.received("POST", RELEASE)).hasSize(1));
+        assertThat(PAYMENT.received("POST", CHARGE)).isEmpty();
+        eventually(() -> assertThat(reconcile(sale).path("redis").path("units_left").asLong()).isOne());
+    }
+
+    @Test
+    void aBuyerCanTryAgainAfterCancellationWithoutLosingTheOldReceipt() throws Exception {
+        String sale = createSale(1);
+        String first = json.readTree(buy(sale, "returning", "tok_declined").body()).path("order_id").asString();
+        eventually(() -> assertThat(reconcile(sale).path("redis").path("units_left").asLong()).isOne());
+
+        var next = buy(sale, "returning", "tok_ok");
+        assertThat(next.statusCode()).isEqualTo(202);
+        String second = json.readTree(next.body()).path("order_id").asString();
+        assertThat(second).isNotEqualTo(first);
+        eventually(() -> assertThat(status(sale, second)).isEqualTo("PAID"));
+        assertThat(status(sale, first)).isEqualTo("CANCELLED");
+        assertThat(json.readTree(buy(sale, "returning", "tok_ok").body()).path("order_id").asString())
+                .isEqualTo(second);
+        assertThat(reconcile(sale).path("consistent").asBoolean()).isTrue();
     }
 
     @Test
@@ -144,12 +204,9 @@ class FlashSaleIT extends OrderTestSupport {
         }
         // A timeout is not a failure: the script may have run once Redis woke up. The buyer's retry then gets that
         // order (200) rather than a new one (202); one order per buyer makes the retry safe either way.
-        var retry = new HttpResponse[1];
-        eventually(() -> {
-            retry[0] = buy(sale, "u-1", "tok_ok");
-            assertThat(retry[0].statusCode()).isIn(200, 202);
-        });
-        String orderId = json.readTree((String) retry[0].body()).path("order_id").asString();
+        var retry = Awaitility.await().atMost(Duration.ofSeconds(15)).until(() -> buy(sale, "u-1", "tok_ok"),
+                r -> r.statusCode() == 200 || r.statusCode() == 202);
+        String orderId = json.readTree(retry.body()).path("order_id").asString();
         eventually(() -> assertThat(status(sale, orderId)).isEqualTo("PAID"));
         assertThat(reconcile(sale).path("consistent").asBoolean()).isTrue();
     }

@@ -169,10 +169,9 @@ def params_for(remediation: dict, observations: list[Observation]) -> dict | Non
     seen = next((o for o in observations if o.probe == source.get("probe") and o.ok), None)
     if seen is None or not seen.value:
         return None
-    if source.get("pick") == "oldest":
-        # One that is itself waiting is being held up, not holding anyone up.
-        rows = sorted((t for t in seen.value if not _waiting(t)),
-                      key=lambda t: (-int(t.get("blocking") or 0), -int(t["age_seconds"])))
+    if source.get("pick") == "confirmed_blocker":
+        rows = sorted((t for t in seen.value if not _waiting(t) and (t.get("blocking") or 0) > 0),
+                      key=lambda t: (-t["blocking"], -int(t["age_seconds"])))
         return {"trx_id": str(rows[0]["trx_id"]), "thread_id": int(rows[0]["thread_id"])} if rows else None
     return None
 
@@ -183,7 +182,9 @@ def options(book: Runbook, observations: list[Observation]) -> list[dict]:
     for r in book.remediations:
         checks = [requirement_holds(req, observations) for req in r.get("requires", [])]
         params = params_for(r, observations)
-        unmet = [why for ok, why in checks if not ok] + ([] if params is not None else ["参数还定不下来"])
+        missing_target = ("未确认符合条件的库存行锁阻塞事务" if r["op"] == "kill_transaction"
+                          else "参数还定不下来")
+        unmet = [why for ok, why in checks if not ok] + ([] if params is not None else [missing_target])
         result.append({"op": r["op"], "title": r["title"], "params": params, "ready": not unmet,
                        "met": [why for ok, why in checks if ok], "unmet": unmet, "effect": r["effect"],
                        "blast_radius": r["blast_radius"], "rollback": r["rollback"]})

@@ -52,6 +52,16 @@ public class OrderRepository {
         }
     }
 
+    /** Claim the same primary key as placement. No items were reserved and no payment was attempted. */
+    void insertCancelledFlashSale(String orderId, String saleId, String userId, String currency, FailureReason reason) {
+        jdbc.sql("""
+                INSERT INTO orders (order_id, user_id, idempotency_key, request_hash, status, failure_reason,
+                                    amount_cents, currency, flash_sale_id, created_at, updated_at)
+                VALUES (:id, :user, :id, SHA2(:id, 256), 'CANCELLED', :reason, 0, :currency, :sale, NOW(3), NOW(3))""")
+                .param("id", orderId).param("user", userId).param("reason", reason.name())
+                .param("currency", currency).param("sale", saleId).update();
+    }
+
     /**
      * Moves the order from {@code from} to {@code to}. Returns false if it is no longer in {@code from}, i.e. someone
      * else (a retry, a background job) moved it first.

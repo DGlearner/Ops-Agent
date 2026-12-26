@@ -9,7 +9,6 @@ import io.github.dglearner.shop.common.DeadlockRetry;
 import io.github.dglearner.shop.common.LogEvents;
 import io.github.dglearner.shop.inventory.InventoryMetrics;
 import io.github.dglearner.shop.inventory.stock.StockRepository;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -64,14 +63,15 @@ public class ReservationService {
         try {
             Reservation reservation = DeadlockRetry.run("reserve", () -> tx.execute(status -> {
                 // The primary key claims the order id; a concurrent duplicate waits here until this commits.
-                reservations.insert(orderId, RESERVED);
+                Reservation receipt = reservations.insertHeader(orderId, RESERVED, items);
                 for (LineItem item : items) {
                     if (!stock.reserve(item.sku(), item.quantity())) {
                         throw shortage(item);
                     }
                 }
+                // The item FK references stock. Insert only after taking the stock locks, never upgrade shared locks.
                 reservations.insertItems(orderId, items);
-                return reservations.find(orderId).orElseThrow();
+                return receipt;
             }));
             metrics.operation("reserve", "reserved");
             log.atInfo().addKeyValue(LogEvents.ACTION, "stock_reserved").addKeyValue("order_id", orderId)
@@ -115,9 +115,10 @@ public class ReservationService {
             ReservationStatus current = reservations.lockStatus(orderId).orElseThrow(() -> notFound(orderId));
             return switch (current) {
                 case RESERVED -> {
-                    reservations.items(orderId).forEach(i -> stock.confirm(i.sku(), i.quantity()));
-                    reservations.updateStatus(orderId, CONFIRMED);
-                    yield new Result(reservations.find(orderId).orElseThrow(), "confirmed");
+                    // Touch the contended stock row last. Both changes still commit or roll back together.
+                    Reservation receipt = reservations.updateStatus(orderId, CONFIRMED);
+                    receipt.items().forEach(i -> stock.confirm(i.sku(), i.quantity()));
+                    yield new Result(receipt, "confirmed");
                 }
                 case CONFIRMED -> new Result(reservations.find(orderId).orElseThrow(), REPLAYED);
                 case RELEASED -> throw new ApiException(HttpStatus.CONFLICT, "RESERVATION_RELEASED",
@@ -134,14 +135,13 @@ public class ReservationService {
             if (current.isEmpty()) {
                 // Release before reserve, e.g. the reserve request timed out and is still in flight. The tombstone
                 // makes that request fail when it arrives (§7.3).
-                reservations.insert(orderId, RELEASED);
-                return new Result(reservations.find(orderId).orElseThrow(), "tombstone");
+                return new Result(reservations.insertHeader(orderId, RELEASED, List.of()), "tombstone");
             }
             return switch (current.get()) {
                 case RESERVED -> {
-                    reservations.items(orderId).forEach(i -> stock.release(i.sku(), i.quantity()));
-                    reservations.updateStatus(orderId, RELEASED);
-                    yield new Result(reservations.find(orderId).orElseThrow(), "released");
+                    Reservation receipt = reservations.updateStatus(orderId, RELEASED);
+                    receipt.items().forEach(i -> stock.release(i.sku(), i.quantity()));
+                    yield new Result(receipt, "released");
                 }
                 case RELEASED -> new Result(reservations.find(orderId).orElseThrow(), REPLAYED);
                 case CONFIRMED -> throw new ApiException(HttpStatus.CONFLICT, "RESERVATION_CONFIRMED",
@@ -190,7 +190,7 @@ public class ReservationService {
 
     /** Sorted by SKU, the lock order; a SKU listed twice is rejected rather than silently merged. */
     private static List<LineItem> normalized(List<LineItem> items) {
-        List<LineItem> sorted = items.stream().sorted(Comparator.comparing(LineItem::sku)).toList();
+        List<LineItem> sorted = LineItem.inLockOrder(items);
         for (int i = 1; i < sorted.size(); i++) {
             if (sorted.get(i).sku().equals(sorted.get(i - 1).sku())) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "DUPLICATE_SKU",

@@ -109,8 +109,10 @@ final class Operations {
                     // It is the one being held up: ending it frees nothing the others wait on.
                     yield new Check(false, "事务 " + trx + " 自己在等锁，不是持有锁的那个", seen);
                 }
-                yield new Check(true, "事务 " + trx + " 已持续 " + found.ageSeconds() + " 秒，"
-                        + (found.blocking() == null ? "阻塞数未知" : "阻塞 " + found.blocking() + " 个"), seen);
+                if (found.blocking() == null || found.blocking() <= 0) {
+                    yield new Check(false, found.blocking() == null ? "无法确认事务的阻塞关系" : "事务已无库存行锁阻塞", seen);
+                }
+                yield new Check(true, "事务 " + trx + " 阻塞库存行锁请求 " + found.blocking() + " 个", seen);
             }
             case "set_switch" -> {
                 String name = (String) p.get("name");
@@ -188,7 +190,8 @@ final class Operations {
                     Map.of("id", "no_lock_waits", "kind", "logs_at_most", "service", "inventory-service",
                             "text", "Lock wait timeout", "max", 0, "title", "库存服务没有新的锁等待超时"),
                     Map.of("id", "orders_paid", "kind", "events_at_least", "service", "order-service",
-                            "event_type", "order_paid", "min", 1, "title", "订单服务有成功支付的订单"));
+                                "event_type", "order_paid", "min", 1, "wait_for_sample", true,
+                                "title", "订单服务有成功支付的订单"));
             case "set_switch" -> {
                 boolean payment = p.get("name").equals("payment.fast-fail");
                 String dependency = payment ? "payment-service" : "inventory-service";

@@ -21,7 +21,7 @@ import org.springframework.web.bind.annotation.RestController;
 /**
  * Buying in a flash sale (docs/shop-design.md §16.2). 202 with a QUEUED order when the sale accepts the buyer, 200
  * with the same order when that buyer asks again (no Idempotency-Key needed: one order per buyer), 409 SOLD_OUT, and
- * 503 when Redis cannot be reached: the sale never falls back to the database, which it exists to protect.
+ * 429 FLASH_SALE_BUSY for new buyers when the queue is full, and 503 when Redis cannot be reached.
  */
 @RestController
 @RequestMapping("/api/v1/flash-sales/{saleId}")

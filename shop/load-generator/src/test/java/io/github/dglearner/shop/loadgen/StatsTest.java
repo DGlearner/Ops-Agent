@@ -23,6 +23,47 @@ class StatsTest {
     }
 
     @Test
+    void onlyAQueueFullResponseWithoutAnOrderIsBackpressure() {
+        var busy = response(429, "{\"code\":\"FLASH_SALE_BUSY\"}");
+        assertThat(busy.flashSaleBusy()).isTrue();
+        assertThat(Stats.outcome(busy)).isEqualTo("HTTP_429/FLASH_SALE_BUSY");
+        assertThat(response(429, "{\"code\":\"OTHER_LIMIT\"}").flashSaleBusy()).isFalse();
+        assertThat(response(503, "{\"code\":\"FLASH_SALE_BUSY\"}").flashSaleBusy()).isFalse();
+        assertThat(response(429, "{\"code\":\"FLASH_SALE_BUSY\",\"order_id\":\"unexpected\"}").flashSaleBusy())
+                .isFalse();
+    }
+
+    @Test
+    void jmeterClassifiesOnlyValidFlashSaleResponsesAsExpected() {
+        String order = "\"sale_id\":\"s\",\"user_id\":\"u\",\"order_id\":\"o\",\"status\":\"QUEUED\"";
+        assertThat(response(202, "{" + order + "}").saleLabel("s", "u", null)).isEqualTo("202 QUEUED");
+        assertThat(response(200, "{" + order + "}").saleLabel("s", "u", "o")).isEqualTo("200 REPLAY");
+        assertThat(response(200, "{" + order + "}").saleLabel("s", "u", "x")).isEqualTo("ERROR");
+        assertThat(response(202, "{" + order + "}").saleLabel("s", "u", "o")).isEqualTo("ERROR");
+        assertThat(response(202, "{" + order + "}").saleLabel("wrong", "u", null)).isEqualTo("ERROR");
+        assertThat(response(202, "{}").saleLabel("s", "u", null)).isEqualTo("ERROR");
+        assertThat(response(409, "{\"code\":\"SOLD_OUT\"}").saleLabel("s", "u", null)).isEqualTo("409 SOLD_OUT");
+        assertThat(response(429, "{\"code\":\"FLASH_SALE_BUSY\"}").saleLabel("s", "u", null))
+                .isEqualTo("429 FLASH_SALE_BUSY");
+        assertThat(response(429, "{\"code\":\"OTHER\"}").saleLabel("s", "u", null)).isEqualTo("ERROR");
+        assertThat(response(503, "{}").saleLabel("s", "u", null)).isEqualTo("ERROR");
+    }
+
+    @Test
+    void jmeterRejectsIncompleteOrdersAndErrorsFromAnotherSale() {
+        String fields = "\"sale_id\":\"s\",\"user_id\":\"u\",\"status\":\"QUEUED\",\"order_id\":";
+        for (String badId : new String[]{"null", "123", "\" \"", "\"\""}) {
+            assertThat(response(202, "{" + fields + badId + "}").saleLabel("s", "u", null)).isEqualTo("ERROR");
+        }
+        assertThat(response(200, "{\"sale_id\":\"s\",\"user_id\":\"u\",\"order_id\":\"o\"}")
+                .saleLabel("s", "u", "o")).isEqualTo("ERROR");
+        assertThat(response(409, "{\"code\":\"SOLD_OUT\",\"sale_id\":\"unrelated\"}")
+                .saleLabel("s", "u", null)).isEqualTo("ERROR");
+        assertThat(response(429, "{\"code\":\"FLASH_SALE_BUSY\",\"sale_id\":\"unrelated\"}")
+                .saleLabel("s", "u", null)).isEqualTo("ERROR");
+    }
+
+    @Test
     void latencyIsKeptPerOutcomeForOriginalRequestsOnly() {
         Stats stats = new Stats();
         for (int ms = 1; ms <= 100; ms++) {

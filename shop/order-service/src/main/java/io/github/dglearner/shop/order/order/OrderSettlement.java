@@ -4,6 +4,7 @@ import io.github.dglearner.shop.order.task.InventoryAction;
 import io.github.dglearner.shop.order.task.InventoryTaskRepository;
 import io.github.dglearner.shop.order.task.InventoryTasks;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -24,6 +25,24 @@ public class OrderSettlement {
         this.tasks = tasks;
         this.tx = tx;
         this.events = events;
+    }
+
+    /** Commit a terminal receipt and the unit-return outbox together. A concurrent placement wins if it
+     * inserted the order first; its own recovery path is then responsible for any remaining steps. */
+    boolean cancelUnplaced(String orderId, String saleId, String userId, String currency, FailureReason reason) {
+        try {
+            tx.executeWithoutResult(status -> {
+                orders.insertCancelledFlashSale(orderId, saleId, userId, currency, reason);
+                events.publishEvent(new OrderCancelled(orderId));
+            });
+            return true;
+        } catch (DuplicateKeyException e) {
+            if (orders.find(orderId).filter(o -> saleId.equals(o.flashSaleId()) && userId.equals(o.userId()))
+                    .isEmpty()) {
+                throw e;
+            }
+            return false;
+        }
     }
 
     /**

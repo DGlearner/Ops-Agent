@@ -54,9 +54,12 @@ shop:
       abandon-after: 60s
       max-backoff: 30s
   flash-sale:
-    # Threads taking accepted orders from the queue: at most this many flash sale orders are placed at once, whatever
-    # the burst at the door.
-    consumers: 4
-    batch: 10
+    # Global stream limit across sales, including work in flight. 0 disables admission control.
+    max-outstanding: 256
+    # Bound concurrent placements while payments wait on the gateway. Recheck stock lock waits and paid rate
+    # before increasing this per-instance limit (docs/flash-sale-validation.md).
+    consumers: 14
+    # The batch is processed sequentially. Keep the second order well within the reclaim timeout.
+    batch: 2
     # A message delivered to a consumer that has not acknowledged it for this long (e.g. it crashed) is taken over.
     claim-after: 30s

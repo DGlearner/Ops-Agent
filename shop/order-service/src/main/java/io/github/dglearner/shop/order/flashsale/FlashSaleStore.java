@@ -30,7 +30,7 @@ public class FlashSaleStore {
     static final String GROUP = "order-service";
 
     enum Outcome {
-        ACCEPTED, BOUGHT, SOLD_OUT, NO_SALE
+        ACCEPTED, BOUGHT, SOLD_OUT, NO_SALE, BUSY, UNAVAILABLE
     }
 
     /** What the sale said: for ACCEPTED and BOUGHT, the buyer's order id. */
@@ -44,9 +44,11 @@ public class FlashSaleStore {
             new ClassPathResource("flashsale/give-back.lua"), Long.class);
 
     private final StringRedisTemplate redis;
+    private final String maxOutstanding;
 
-    public FlashSaleStore(StringRedisTemplate redis) {
+    public FlashSaleStore(StringRedisTemplate redis, FlashSaleProperties properties) {
         this.redis = redis;
+        this.maxOutstanding = Integer.toString(properties.maxOutstanding());
     }
 
     /** Puts a new sale into Redis: all of its stock left, no buyers. */
@@ -58,7 +60,8 @@ public class FlashSaleStore {
 
     /** One atomic step: an earlier order of this buyer, sold out, or a unit taken and the order queued. */
     Attempt tryBuy(String saleId, String userId, String orderId, String paymentToken) {
-        List<?> result = redis.execute(TRY_BUY, keys(saleId, QUEUE), userId, orderId, saleId, paymentToken);
+        List<?> result = redis.execute(TRY_BUY, keys(saleId, QUEUE), userId, orderId, saleId, paymentToken,
+                GROUP, maxOutstanding);
         return new Attempt(Outcome.valueOf((String) result.get(0)), (String) result.get(1));
     }
 

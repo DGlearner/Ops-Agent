@@ -1,11 +1,9 @@
 package io.github.dglearner.shop.order.flashsale;
 
 import io.github.dglearner.shop.common.LogEvents;
-import io.github.dglearner.shop.order.order.Order;
+import io.github.dglearner.shop.order.order.FailureReason;
 import io.github.dglearner.shop.order.order.OrderService;
 import io.github.dglearner.shop.order.redis.RedisFailureLog;
-import io.micrometer.core.instrument.Gauge;
-import io.micrometer.core.instrument.MeterRegistry;
 import java.lang.management.ManagementFactory;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -13,9 +11,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBooleanProperty;
@@ -59,22 +55,17 @@ public class FlashSaleQueue implements SmartLifecycle {
     private final RedisFailureLog redisFailures;
     private final FlashSaleProperties properties;
     private final String instance = instanceName();
-    private final AtomicLong pending = new AtomicLong();
     private final List<Thread> threads = new ArrayList<>();
     private volatile boolean running;
 
     public FlashSaleQueue(StringRedisTemplate redis, FlashSaleStore store, FlashSaleRepository sales,
-            OrderService orders, RedisFailureLog redisFailures, FlashSaleProperties properties,
-            MeterRegistry registry) {
+            OrderService orders, RedisFailureLog redisFailures, FlashSaleProperties properties) {
         this.streams = redis.opsForStream();
         this.store = store;
         this.sales = sales;
         this.orders = orders;
         this.redisFailures = redisFailures;
         this.properties = properties;
-        Gauge.builder("shop.flash_sale.queue.pending", pending, AtomicLong::get)
-                .description("accepted flash sale orders delivered to a consumer but not yet acknowledged")
-                .register(registry);
     }
 
     @Override
@@ -125,11 +116,13 @@ public class FlashSaleQueue implements SmartLifecycle {
                     pause(IDLE);
                     continue;
                 }
-                records.forEach(this::handle);
+                records.forEach(record -> handle(record, 0));
             } catch (DataAccessException e) {
                 // A read that timed out may still have run once Redis answered again, delivering messages to this
                 // consumer whose reply was lost. They are pending under its name: read them back first (ID 0)
                 // instead of waiting claim-after for reclaim().
+                // A restart may also have removed the stream/group. Creation tolerates an existing group.
+                groupReady = false;
                 ownPending = true;
                 redisFailures.failed("read_queue", e);
                 pause(Duration.ofSeconds(1));
@@ -153,17 +146,12 @@ public class FlashSaleQueue implements SmartLifecycle {
             return;
         }
         try {
-            pending.set(streams.pending(FlashSaleStore.QUEUE, FlashSaleStore.GROUP).getTotalPendingMessages());
             Duration idle = properties.claimAfter();
             for (PendingMessage message : streams.pending(FlashSaleStore.QUEUE, FlashSaleStore.GROUP,
                     Range.unbounded(), 100, idle)) {
                 for (MapRecord<String, Object, Object> record : streams.claim(FlashSaleStore.QUEUE,
                         FlashSaleStore.GROUP, instance + "-reclaim", idle, message.getId())) {
-                    if (message.getTotalDeliveryCount() >= MAX_DELIVERIES) {
-                        giveUp(record, message.getTotalDeliveryCount());
-                    } else {
-                        handle(record);
-                    }
+                    handle(record, message.getTotalDeliveryCount());
                 }
             }
         } catch (DataAccessException e) {
@@ -172,25 +160,32 @@ public class FlashSaleQueue implements SmartLifecycle {
     }
 
     /** Places the order and acknowledges the message; on failure leaves it pending for {@link #reclaim}. */
-    private void handle(MapRecord<String, Object, Object> record) {
+    private void handle(MapRecord<String, Object, Object> record, long priorDeliveries) {
         Map<Object, Object> fields = record.getValue();
         String orderId = (String) fields.get("order_id");
         String saleId = (String) fields.get("sale_id");
         String userId = (String) fields.get("user_id");
         String token = (String) fields.get("payment_token");
-        if (orderId == null || saleId == null || userId == null || token == null) {
+        if (orderId == null || saleId == null || userId == null) {
             log.atError().addKeyValue(LogEvents.ACTION, "flash_sale_message_invalid")
                     .addKeyValue("message_id", record.getId().getValue()).log("Malformed flash sale message dropped");
             acknowledge(record);
             return;
         }
         try {
-            Optional<FlashSale> sale = sales.find(saleId);
-            Optional<Order> placed = sale.isEmpty() ? Optional.empty()
-                    : orders.placeFlashSaleOrder(saleId, sale.get().sku(), orderId, userId, token);
-            if (placed.isEmpty()) {
-                // No such sale, or the buyer already has another order of it: this order will never exist.
-                store.giveBack(saleId, userId, orderId);
+            if (priorDeliveries >= MAX_DELIVERIES) {
+                if (orders.cancelUnplacedFlashSale(saleId, orderId, userId, FailureReason.QUEUE_EXHAUSTED)) {
+                    log.atError().addKeyValue(LogEvents.ACTION, "flash_sale_order_given_up")
+                            .addKeyValue("order_id", orderId).addKeyValue("flash_sale_id", saleId)
+                            .addKeyValue("deliveries", priorDeliveries)
+                            .log("Flash sale order given up after {} deliveries", priorDeliveries);
+                }
+            } else {
+                var sale = sales.cached(saleId);
+                if (sale.isEmpty() || token == null
+                        || orders.placeFlashSaleOrder(saleId, sale.get().sku(), orderId, userId, token).isEmpty()) {
+                    orders.cancelUnplacedFlashSale(saleId, orderId, userId, FailureReason.QUEUE_REJECTED);
+                }
             }
             acknowledge(record);
         } catch (DataAccessException e) {
@@ -203,25 +198,6 @@ public class FlashSaleQueue implements SmartLifecycle {
                     .addKeyValue("flash_sale_id", saleId).addKeyValue("error_type", e.getClass().getSimpleName())
                     .log("Flash sale order failed, will retry: {}", e.getMessage(), e);
         }
-    }
-
-    /** A message that keeps failing: the unit goes back to the sale, so it is not lost to a phantom order. */
-    private void giveUp(MapRecord<String, Object, Object> record, long deliveries) {
-        Map<Object, Object> fields = record.getValue();
-        String orderId = (String) fields.get("order_id");
-        String saleId = (String) fields.get("sale_id");
-        String userId = (String) fields.get("user_id");
-        try {
-            if (orderId != null && orders.find(orderId).isEmpty()) {
-                store.giveBack(saleId, userId, orderId);
-            }
-        } catch (DataAccessException e) {
-            return; // stays pending: given up on a later round
-        }
-        log.atError().addKeyValue(LogEvents.ACTION, "flash_sale_order_given_up").addKeyValue("order_id", orderId)
-                .addKeyValue("flash_sale_id", saleId).addKeyValue("deliveries", deliveries)
-                .log("Flash sale order given up after {} deliveries", deliveries);
-        acknowledge(record);
     }
 
     /**

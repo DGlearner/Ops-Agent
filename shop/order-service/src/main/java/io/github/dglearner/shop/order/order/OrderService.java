@@ -12,6 +12,7 @@ import io.github.dglearner.shop.common.LogEvents;
 import io.github.dglearner.shop.order.OrderProperties;
 import io.github.dglearner.shop.order.catalog.Product;
 import io.github.dglearner.shop.order.catalog.ProductRepository;
+import io.github.dglearner.shop.order.client.CallFailure;
 import io.github.dglearner.shop.order.client.InventoryClient;
 import io.github.dglearner.shop.order.client.InventoryClient.ReserveResult;
 import io.github.dglearner.shop.order.client.PaymentClient;
@@ -93,7 +94,7 @@ public class OrderService {
                 .addKeyValue("order_id", orderId).addKeyValue("user_id", request.userId())
                 .addKeyValue("amount_cents", amount).addKeyValue("items", describe(lines)).log("Order created");
 
-        Order order = place(orderId, request.userId(), lines, amount, token);
+        Order order = place(orderId, request.userId(), lines, amount, token, false);
         metrics.placed(order);
         logOutcome(order);
         return new Result(order, false);
@@ -101,6 +102,10 @@ public class OrderService {
 
     public Optional<Order> find(String orderId) {
         return orders.find(orderId);
+    }
+
+    public boolean cancelUnplacedFlashSale(String saleId, String orderId, String userId, FailureReason reason) {
+        return settlement.cancelUnplaced(orderId, saleId, userId, currency, reason);
     }
 
     /**
@@ -124,7 +129,7 @@ public class OrderService {
                 log.atWarn().addKeyValue(LogEvents.ACTION, "flash_sale_duplicate_buyer")
                         .addKeyValue("order_id", orderId).addKeyValue("user_id", userId)
                         .addKeyValue("flash_sale_id", saleId)
-                        .log("Buyer already has an order of this flash sale; the accepted order is dropped");
+                        .log("Buyer already has an active order of this flash sale");
             }
             return delivered;
         }
@@ -133,13 +138,14 @@ public class OrderService {
                 .addKeyValue("amount_cents", amount).addKeyValue("items", describe(lines))
                 .addKeyValue("flash_sale_id", saleId).log("Flash sale order created");
 
-        Order order = place(orderId, userId, lines, amount, paymentToken);
+        Order order = place(orderId, userId, lines, amount, paymentToken, true);
         metrics.placed(order);
         logOutcome(order);
         return Optional.of(order);
     }
 
-    private Order place(String orderId, String userId, List<OrderLine> lines, long amount, String token) {
+    private Order place(String orderId, String userId, List<OrderLine> lines, long amount, String token,
+            boolean queued) {
         if (switches.isOn(Switches.INVENTORY_FAST_FAIL)) {
             // Degraded on purpose: no reservation was sent, so there is nothing to release.
             degraded(orderId, "inventory-service", "reserve");
@@ -158,8 +164,14 @@ public class OrderService {
                         .addKeyValue("operation", "reserve").addKeyValue("order_id", orderId)
                         .addKeyValue("failure", failed.failure().kind())
                         .log("Inventory reservation failed: {}", failed.failure().detail());
-                // Even after a timeout the reservation may exist, or still arrive: release it (§7.3).
-                return settle(orderId, CREATED, CANCELLED, FailureReason.INVENTORY_UNAVAILABLE, InventoryAction.RELEASE);
+                // A queued buyer has already received a receipt. Read back once after a timeout, never re-POST.
+                if (!queued || failed.failure().kind() != CallFailure.Kind.TIMEOUT
+                        || !inventory.isReserved(orderId, lines)) {
+                    return settle(orderId, CREATED, CANCELLED, FailureReason.INVENTORY_UNAVAILABLE,
+                            InventoryAction.RELEASE);
+                }
+                log.atInfo().addKeyValue(LogEvents.ACTION, "reservation_verified_after_timeout")
+                        .addKeyValue("order_id", orderId).log("Verified the reservation after a lost response");
             }
         }
         if (!orders.transition(orderId, CREATED, STOCK_RESERVED, null)) {

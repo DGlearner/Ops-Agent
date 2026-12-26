@@ -233,9 +233,16 @@ class CaseworkIT extends CoreTestSupport {
 
         c = json(get("/api/v1/cases/" + id));
         JsonNode holder = json(post("/api/v1/remediations", kill(id, incident, "k-2", "42", 8, c)));
-        assertThat(holder.path("status").asString()).isEqualTo("executed");
-        assertThat(holder.path("precheck").path("detail").asString()).contains("阻塞数未知");
-        assertThat(lab.changes).contains("kill 8");
+        assertThat(holder.path("status").asString()).isEqualTo("blocked");
+        assertThat(holder.path("precheck").path("detail").asString()).contains("无法确认");
+        assertThat(lab.changes).doesNotContain("kill 8");
+
+        c = json(get("/api/v1/cases/" + id));
+        lab.transactions.add(new LabOperator.Transaction("43", 9, 25, "RUNNING", 0, "svc"));
+        JsonNode cleared = json(post("/api/v1/remediations", kill(id, incident, "k-3", "43", 9, c)));
+        assertThat(cleared.path("status").asString()).isEqualTo("blocked");
+        assertThat(cleared.path("precheck").path("detail").asString()).contains("已无库存行锁阻塞");
+        assertThat(lab.changes).doesNotContain("kill 9");
     }
 
     private static String kill(String caseId, String incident, String action, String trx, long thread, JsonNode c)

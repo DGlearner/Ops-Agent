@@ -385,7 +385,22 @@ class ActionDesk:
             origin={"run_id": run.get("run_id"), "session_id": action["session_id"],
                     "snapshot_digest": run.get("snapshot_digest")})
         body = outcome.response if isinstance(outcome.response, dict) else {}
-        if outcome.ok:
+        if outcome.status == 0:
+            try:
+                records = await asyncio.to_thread(self._core.remediations, case["case_id"])
+                body = next((r for r in records if r.get("action_id") == action["action_id"]
+                             and r.get("payload_digest") == action["payload_digest"]), {})
+            except CoreApiError:
+                log.warning("chat: remediation receipt read-back failed", exc_info=True)
+            if action["kind"] == "kill_transaction" and not body.get("receipt"):
+                try:
+                    rows = await asyncio.to_thread(self._core.lab_transactions, 0)
+                    target = action["params"]["trx_id"]
+                    present = any(str(row["trx_id"]) == target for row in rows)
+                    checks.append(f"读回事务 {target}：{'仍存在' if present else '已不存在'}，无法确认本次操作结果")
+                except CoreApiError:
+                    checks.append("无法读回事务状态")
+        if outcome.ok or body.get("receipt"):
             core_status = body.get("status")
             status = {"executed": "succeeded", "failed": "failed", "blocked": "blocked"}.get(core_status, "unknown")
             summary = (body.get("receipt") or {}).get("summary") or f"core-service 记为 {core_status}"

@@ -52,7 +52,7 @@ class OrderRecoveryIT extends OrderTestSupport {
         String orderId = json.readValue(response.body(), Order.class).orderId();
         eventually(() -> {
             assertThat(order(orderId).status()).isEqualTo(OrderStatus.PAID);
-            assertThat(tasks.find(orderId)).hasValueSatisfying(t -> assertThat(t.status()).isEqualTo(InventoryTask.DONE));
+            assertInventoryDone(orderId);
         });
         assertThat(INVENTORY.received("POST", confirmOf(orderId))).hasSize(1);
         assertThat(INVENTORY.received("POST", releaseOf(orderId))).isEmpty();
@@ -69,6 +69,7 @@ class OrderRecoveryIT extends OrderTestSupport {
             Order order = order(orderId);
             assertThat(order.status()).isEqualTo(OrderStatus.CANCELLED);
             assertThat(order.failureReason()).isEqualTo(FailureReason.PAYMENT_UNAVAILABLE);
+            assertInventoryDone(orderId);
             assertThat(INVENTORY.received("POST", releaseOf(orderId))).hasSize(1);
         });
     }
@@ -76,16 +77,18 @@ class OrderRecoveryIT extends OrderTestSupport {
     @Test
     void chargeStillAtTheProviderIsAskedAboutAgainLater() throws Exception {
         PAYMENT.on("POST", CHARGE, r -> Reply.json(503, "{}"));
-        AtomicInteger voids = new AtomicInteger();
-        // Only this test's orders reach the stub as PAYMENT_UNKNOWN, so the counter is not shared with other tests.
-        PAYMENT.on("POST", VOID, r -> voids.incrementAndGet() < 3
+        Map<String, AtomicInteger> voids = new ConcurrentHashMap<>();
+        PAYMENT.on("POST", VOID, r -> voids.computeIfAbsent(r.path(), p -> new AtomicInteger()).incrementAndGet() < 3
                 ? Reply.json(200, "{\"payment_id\":\"p-3\",\"status\":\"PROCESSING\"}")
                 : Reply.json(200, "{\"payment_id\":\"p-3\",\"status\":\"DECLINED\",\"decline_reason\":\"INSUFFICIENT_FUNDS\"}"));
 
         String orderId = json.readValue(placeOrder(newKey(), "u-1", oneItem(), null).body(), Order.class).orderId();
 
-        eventually(() -> assertThat(order(orderId).failureReason()).isEqualTo(FailureReason.PAYMENT_DECLINED));
-        assertThat(voids.get()).isGreaterThanOrEqualTo(3);
+        eventually(() -> {
+            assertThat(order(orderId).failureReason()).isEqualTo(FailureReason.PAYMENT_DECLINED);
+            assertInventoryDone(orderId);
+        });
+        assertThat(PAYMENT.received("POST", "/api/v1/payments/" + orderId + "/void")).hasSizeGreaterThanOrEqualTo(3);
         assertThat(INVENTORY.received("POST", releaseOf(orderId))).hasSize(1);
     }
 
@@ -120,6 +123,8 @@ class OrderRecoveryIT extends OrderTestSupport {
             assertThat(first.failureReason()).isEqualTo(FailureReason.ABANDONED);
             // Its charge may have been sent, so it goes through reconciliation rather than straight to cancelled.
             assertThat(second.failureReason()).isEqualTo(FailureReason.PAYMENT_UNAVAILABLE);
+            assertInventoryDone(beforeReserving);
+            assertInventoryDone(afterReserving);
         });
         assertThat(INVENTORY.received("POST", releaseOf(beforeReserving))).hasSize(1);
         assertThat(INVENTORY.received("POST", releaseOf(afterReserving))).hasSize(1);
@@ -127,6 +132,11 @@ class OrderRecoveryIT extends OrderTestSupport {
         assertThat(metrics())
                 .contains("shop_order_recovery_total{action=\"abandoned\",application=\"order-service\",result=\"cancelled\"}")
                 .contains("shop_order_recovery_total{action=\"reconcile\",application=\"order-service\",result=\"voided\"}");
+    }
+
+    // The order's terminal state commits before the inventory call is sent.
+    private void assertInventoryDone(String orderId) {
+        assertThat(tasks.find(orderId)).hasValueSatisfying(t -> assertThat(t.status()).isEqualTo(InventoryTask.DONE));
     }
 
     private static String confirmOf(String orderId) {

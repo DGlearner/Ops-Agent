@@ -107,7 +107,7 @@ cd web && npm ci && npm run dev     # http://127.0.0.1:5180，/api 转发到 cor
 给 Ops-Agent 监控用的最小电商系统：订单、库存、支付模拟三个服务。它们产生结构化日志、跨服务 trace 和指标，可以注入超时与故障。设计见 [docs/shop-design.md](docs/shop-design.md)；演练控制台 `./gradlew :shop:lab:bootRun`，http://localhost:8090（shop-design §15）。
 
 ```bash
-cd deploy/shop && docker compose up -d                  # MySQL 8.4 和秒杀用的 Redis（与 Ops-Agent 的基础设施分开）
+docker compose -f deploy/shop/compose.yaml up -d --wait  # MySQL 8.4 和 Redis 8.8
 ./gradlew :shop:inventory-service:bootRun              # 8092
 ./gradlew :shop:payment-service:bootRun                # 8093
 ./gradlew :shop:order-service:bootRun                  # 8091
@@ -118,7 +118,8 @@ cd deploy/shop && docker compose up -d                  # MySQL 8.4 和秒杀用
 - 请求生成工具也可以先用 `./gradlew :shop:load-generator:installDist` 安装，再运行 `shop/load-generator/build/install/load-generator/bin/load-generator`（Windows 上运行同目录下的 `.bat`）。
 - 运行结束时，请求生成工具核对重复请求、库存账目和资金（已付款的订单都扣了款，取消的都没扣），有任何不一致就以非 0 退出。参数见 `--help`。
 - 故障场景：`--scenario payment-timeout` 等 8 个，见设计文档 §10。管理端口上的 `/actuator/faults` 可以手动注入延迟和错误。
-- 秒杀：`--seckill SKU-2001 --stock 100 --rate 200 --duration 10s`。资格判断和一人一单在 Redis 里用一个 Lua 脚本完成，受理的订单进 Redis Stream，由订单服务的消费者组异步下单；结束时核对库存、资金，并对账 Redis 与 MySQL。设计和与普通下单的对比实验见设计文档 §16。
+- 用 `--seckill SKU-2001 --stock 100 --rate 200 --duration 10s` 演示秒杀。Redis Lua 在扣减前同时检查购买资格和队列容量，Redis Stream 消费者异步建单。积压达到 256 单时新买家收到 429，已受理的买家仍可查询原订单。取消与返还名额采用事务发件箱。见[设计文档 §16](docs/shop-design.md)。
+- [JMeter 压测](shop/jmeter/README.md)使用独立测试库，生成包含受理、重复、售罄、限流的 HTML 报告，并逐单核对付款、库存和活动名额。[实测数据与复现方法](docs/flash-sale-validation.md)分别记录入口响应和异步结算。
 - 商品缓存：`--product SKU-1001 --rate 500 --duration 20s --update-every 50ms` 读商品详情、同时改价，统计读到旧版本的次数和滞后，结束时检查缓存是否与 MySQL 一致；`--unknown-rate 0.9` 混入不存在的商品。缓存的设计（本地 + Redis、布隆过滤器、重建锁、带版本号的失效）和实验见设计文档 §17。
 - 日志：`logs/shop/<服务名>.log`，每行一条 ECS JSON，带 `trace.id`。用 `tools/log-shipper` 送进 Ops-Agent 检测，见 [docs/shop-design.md](docs/shop-design.md) §12.2、§14。
 - 指标：`http://localhost:819x/actuator/prometheus`，管理端口只监听 127.0.0.1。

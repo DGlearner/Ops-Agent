@@ -32,6 +32,10 @@ final class ResourceSampler {
             new Gauge("hikaricp.connections.active", null, "db_connections_active"),
             new Gauge("hikaricp.connections.pending", null, "db_connections_pending"),
             new Gauge("hikaricp.connections.max", null, "db_connections_max"),
+            new Gauge("shop.flash_sale.queue.lag", null, "flash_sale_unread"),
+            new Gauge("shop.flash_sale.queue.pending", null, "flash_sale_pending"),
+            new Gauge("shop.flash_sale.queue.outstanding", null, "flash_sale_outstanding"),
+            new Gauge("shop.flash_sale.queue.oldest.age", null, "flash_sale_oldest_seconds"),
             new Gauge("tomcat.threads.busy", null, "request_threads_busy"),
             new Gauge("tomcat.threads.config.max", null, "request_threads_max"),
             new Gauge("jvm.memory.used", "area:heap", "heap_used_mb"));
@@ -95,14 +99,20 @@ final class ResourceSampler {
             for (String service : services) {
                 Map<String, Double> sample = new LinkedHashMap<>();
                 for (Gauge gauge : GAUGES) {
+                    if (gauge.metric().startsWith("shop.flash_sale.") && !"order".equals(service)) {
+                        continue;
+                    }
                     ShopClient.Response response = client.admin(service, "GET", "/actuator/metrics/" + gauge.metric()
                             + (gauge.tag() == null ? "" : "?tag=" + gauge.tag()), null);
-                    if (response.status() != 200) {
+                    if (response.status() != 200 || response.body().path("measurements").isEmpty()) {
                         continue;
                     }
                     double value = 0;
                     for (var m : response.body().path("measurements")) {
-                        value += m.path("value").asDouble();
+                        value += m.path("value").asDouble(Double.NaN);
+                    }
+                    if (!Double.isFinite(value)) {
+                        continue;
                     }
                     if (gauge.label().endsWith("_mb")) {
                         value /= 1024 * 1024;

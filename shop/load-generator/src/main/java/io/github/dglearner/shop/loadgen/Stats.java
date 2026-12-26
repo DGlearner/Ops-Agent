@@ -26,6 +26,8 @@ final class Stats {
     final LongAdder retries = new LongAdder();
     /** Flash sale through Redis: buyers turned away with 409 SOLD_OUT, which creates no order. */
     final LongAdder soldOut = new LongAdder();
+    /** Responses (including duplicate requests) explicitly rejected by the flash sale queue. */
+    final LongAdder backpressured = new LongAdder();
     private final ConcurrentLinkedQueue<Long> latencies = new ConcurrentLinkedQueue<>();
     private final Map<String, ConcurrentLinkedQueue<Long>> latenciesByOutcome = new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<String> failures = new ConcurrentLinkedQueue<>();

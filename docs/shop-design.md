@@ -254,7 +254,8 @@ payment (payment_id PK, order_id UNIQUE, user_id, amount_cents, currency,
 
 - 扣减用条件更新：`UPDATE stock SET available = available - ?, reserved = reserved + ? WHERE sku = ? AND available >= ?`，影响 0 行即为库存不足。
 - 多商品订单在同一个事务里扣减，任何一项不足就整单回滚。
-- 按 SKU 排序加锁，避免两个订单以相反顺序锁行而死锁。
+- 预留、确认、释放及重试均按 Java 的 SKU 字符串顺序处理明细，避免数据库排序规则不同导致重试误判或加锁顺序相反。
+- 预留时先写预留单头并读取数据库时间，复用请求中已排序的明细生成回执。库存条件更新通过后才插入带外键的明细，避免提前取得库存共享锁再升级。确认、释放时先锁定预留单并更新状态、读取明细，最后更新库存并提交。库存操作失败会回滚整个事务，减少持有热点库存行锁期间的查询。
 - 数据库层再加两道 CHECK 约束作为最后防线：数量不为负，`available + reserved + sold = total`。账目一旦算错，写入会直接失败。
 
 ### 7.3 订单服务 → 库存服务：空回滚与防悬挂
@@ -808,21 +809,21 @@ R1 的抢购走普通下单接口：每个请求都在库存服务里抢同一�
 
 ```
 buyer ──POST /api/v1/flash-sales/{id}/orders──▶ order-service ──Lua──▶ Redis: units left, buyers, queue (stream)
-   ◀── 202 QUEUED / 200 same order / 409 SOLD_OUT                         │
-                                                                          ▼ consumer group, 4 threads
+   ◀── 202 QUEUED / 200 same order / 409 SOLD_OUT / 429 FLASH_SALE_BUSY   │
+                                                                          ▼ consumer group, 14 threads
                                        order-service: create order ──▶ inventory (reserve) ──▶ payment ──▶ confirm
-                                                     (Saga of §4, unchanged)
+                                                     (Saga of §4)
                                        cancelled ──outbox──▶ unit back to Redis (Lua)
 ```
 
 ### 16.1 活动
 
 - `flash_sale` 表（订单库）：活动 id、SKU、名额、开始和结束时间。管理端口 `POST /actuator/flashsales {"sku","stock","seconds"}` 立即开一场活动，写入 MySQL 后把名额载入 Redis。库存服务里的可售数量要另外准备好（`/actuator/stockprep`）：Redis 决定谁能买，库存账本仍在库存服务。
-- 请求路径上的活动信息来自本地缓存（5 s）。同一个活动同时未命中只查一次数据库（`ConcurrentHashMap.compute`，防击穿）；不存在的活动 id 也缓存 1 s，并先校验 id 格式（防穿透）；缓存条目有上限。
+- 受理和消费在同一进程内共享 Caffeine 活动缓存，最多 10,000 条。同一活动的并发未命中合并为一次数据库读取。活动元数据缓存 5 秒，查无记录缓存 1 秒，新建活动后使旧条目失效。价格、库存和管理端对账直接走各自的数据源。
 
 ### 16.2 受理：一次 Lua 调用
 
-`try-buy.lua` 原子地完成：这个买家已经有订单，返回那个订单；名额用完，返回售罄；否则名额减一、记下买家和订单 id、把订单写入队列（`XADD`）。
+`try-buy.lua` 先检查买家是否已持有订单和名额是否售罄，再判断队列容量。通过后，在同一个脚本内写入 Stream、扣减名额并登记订单。Redis 脚本发生运行时错误时不会回滚已执行的命令，因此先执行可能因队列异常失败的 `XADD`。项目使用 Redis 8.8，`ACKED MAXLEN ~ 10000` 只裁剪所有消费组均已确认的旧消息，保留未读和待确认记录。
 
 | Redis 键 | 内容 |
 |---|---|
@@ -832,20 +833,24 @@ buyer ──POST /api/v1/flash-sales/{id}/orders──▶ order-service ──Lu
 | `shop:flash-sale:queue` | 已受理订单的 Stream，所有活动共用 |
 
 - 脚本保证任何时刻 `left + buyers = 名额`。
+- 所有活动共用一个消费组。脚本直接读 `XINFO GROUPS`，用 `lag + pending` 计算未读和已投递未确认的总数。达到 `shop.flash-sale.max-outstanding`（默认 256）时，新请求收到 429 `FLASH_SALE_BUSY` 和 `Retry-After: 1`，不扣名额、不创建订单。已持有订单和已售罄的响应优先。获取不到消费组或积压数据时拒绝新受理并返回 503。多实例须使用相同上限，0 关闭容量检查，用于对照实验。
 - **应答：** 受理返回 202 和 `QUEUED` 的订单 id（`Location` 指向查询地址）；同一个买家再来返回 200 和原订单（`Idempotent-Replayed`），不需要幂等键；售罄返回 409 `SOLD_OUT`；活动不存在 404，未开始或已结束 409。
 - **Redis 不可用时返回 503，不退回数据库路径。** 秒杀就是为了挡住数据库前面的洪峰，Redis 挂了再把流量放给数据库，等于把 R1 的问题原样请回来。普通下单不依赖 Redis，照常工作；order-service 的健康检查也不计入 Redis。
 - **超时不等于失败。** 命令在客户端 500 ms 超时，但可能已经写进连接，Redis 恢复后照样执行（集成测试里暂停 Redis 时实际发生了）。买家拿到 503 后重试，按一人一单拿到那次其实成功的订单，所以重试是安全的。
-- 售罄的请求只读两个键，不碰数据库、不加锁。是否再加“本地售罄标记”（JVM 里记一个标志，连 Redis 都不访问）：没加，因为实测瓶颈不在 Redis（§16.6），而且它会让“已经买到的人重试”也收到售罄，破坏上面的幂等应答。
+- 活动缓存命中时，售罄路径只读 Redis 的两个键，不锁库存行。进程内不缓存售罄状态，以免拦住已受理买家的重试或取消后释放的名额。
 - 一个活动的键用同一个 hash tag，但队列不是，所以要求单实例 Redis；集群时每个活动用自己的队列，放在同一个 tag 下。
 
 ### 16.3 下单：消费者组
 
-- order-service 里固定 4 个消费者线程（`shop.flash-sale.consumers`），用消费者组读队列，逐条调用原有的下单流程（§4：建单、预留、扣款、确认）。同时下单的秒杀订单最多 4 个，不论门口来了多少人：**队列削峰**，库存的热点行只承受成交的订单。
+- 每个 order-service 实例默认启动 14 个消费者线程（`shop.flash-sale.consumers`），每次最多取 2 条（`batch`），依次完成建单、预留、扣款、确认。小批次减少慢订单占住后续消息的时间，定时接管任务独立于这些线程。
+- 支付等待期间不持有数据库连接，可让其他线程推进订单。继续加线程会增加同一 SKU 的行锁竞争。更换机器、支付耗时或实例数时，应按[成交率和积压实测](flash-sale-validation.md)重新校准。
+- 异步秒杀预留库存超时时，消费者按订单号查询一次库存服务。仅当订单号、商品和数量匹配，且状态为 `RESERVED` 时继续扣款。查询失败、状态或明细不符时仍取消并补偿。普通同步下单保留原超时策略。
 - **先处理、后确认（XACK）**。消息带着订单 id，建单是幂等的（主键冲突说明已经建过，原样返回），所以同一条消息投递两次只有一个订单。建单失败（例如 MySQL 停了）不确认，消息留在待处理列表里。
-- **接管：** 待处理超过 30 s（`claim-after`）的消息，由任意实例的定时任务用 XPENDING + XCLAIM 接管；XCLAIM 带同样的最小空闲时间，只有一个实例能拿到。投递 20 次仍失败的放弃：名额还给活动，记 ERROR。
+- 消息被投递后超过 30 秒（`claim-after`）未确认，定时任务通过 XPENDING + XCLAIM 接管。接管时若已投递至少 20 次仍未建单，先持久化 `CANCELLED / QUEUE_EXHAUSTED` 和返还名额的记录，再确认消息。已建单的订单由原有恢复流程负责，不会重复归还。数据库写入失败会保留待确认消息。
 - **自己名下的待处理消息：** 读队列的命令在客户端超时、但 Redis 恢复后照样执行时，消息已经投递给这个消费者，回复却丢了。所以读失败之后，下一轮先从 ID 0 读一遍自己名下没确认的消息，不必等 30 s 的接管。集成测试里这把 Redis 恢复后的订单延迟从 30 s 降到 1 s 左右。
 - 空队列时每 200 ms 读一次，不用阻塞读：阻塞读需要单独的连接，而且等待时间必须小于命令超时。
-- **数据库兜底：** `orders` 表加了 `flash_sale_id` 和唯一约束 `(flash_sale_id, user_id)`。Redis 丢了买家记录（例如 AOF 来不及落盘就崩溃）时，同一个买家的第二个订单在这里失败，名额还回去，记 `flash_sale_duplicate_buyer`。
+- Flyway V5 将 `orders` 的唯一索引限定在同一活动、同一买家的未取消订单上。支付成功或在途的订单仍占用资格，取消后买家可重新购买，旧订单号保留取消原因。数据库发现重复的有效订单时，第二个订单被标记为 `CANCELLED / QUEUE_REJECTED`，只归还该订单的名额。
+- 查询先读订单库，尚未建单时再读 Redis 的买家映射。如果两处都没有，最后再读一次订单库，覆盖两次读取之间完成取消和名额归还的情况。读队列失败后，消费者会重新确认消费组存在，空 Stream 丢失后可重建。已经丢失的消息无法靠重建恢复。
 
 ### 16.4 名额归还
 
@@ -863,7 +868,11 @@ buyer ──POST /api/v1/flash-sales/{id}/orders──▶ order-service ──Lu
 
 **已知局限：** Redis 用 AOF、每秒刷盘，崩溃最多丢最后一秒：这一秒内被受理的买家拿到了订单 id，但订单不会被建出来，查询返回 404，名额也随之丢失（Redis 自身仍然自洽）。要零丢失需要每次写都刷盘（`appendfsync always`），吞吐会下降。活动结束后 Redis 键的清理没做。`user_id` 由客户端传入，一人一单要真正可靠，需要认证得到的身份。
 
+指标 `shop.flash_sale.queue.lag`、`.pending`、`.outstanding`、`.oldest.age` 分别记录未读量、处理中数量、积压总数、最老未完成消息的年龄（秒）。即使本实例关闭了消费，也会每秒从 Redis 采样，数据不可用时显示 NaN。请求计数 `shop.flash_sale.requests{result="busy"}` 记录容量拒绝次数。采样值只用于观测，受理判断读取实时数据。
+
 ### 16.6 实验结果（开发服务器，2026-10-18）
+
+下表保留当时的无上限配置。当前默认值与 2026-12-21 本地对照结果见[秒杀压测与故障验证](flash-sale-validation.md)，新实验可直接运行 [JMeter 计划](../shop/jmeter/README.md)。
 
 条件与 R1 相同（§11.6）：order-service、inventory-service 各 0.75 核，payment-service 0.5 核，MySQL 1 核，每个服务 512 MB（堆 256 MB）；新增的 Redis 0.5 核。先用普通订单每秒 30 单预热 90 s，再用秒杀每秒 200 单预热 20 s。与 R1 对照的三次请求生成工具仍是 0.5 核；它在每秒约 190 个请求时就用满了 0.5 核，所以计划每秒 1000 单的实验给它 1.5 核（整机 CPU 峰值 3.2 核）。原始报告在 `runs/r4-*.json`。
 

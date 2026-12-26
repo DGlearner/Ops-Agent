@@ -14,12 +14,18 @@ public class ReservationRepository {
         this.jdbc = jdbc;
     }
 
-    /** Throws {@code DuplicateKeyException} if the order already has a reservation (or tombstone). */
-    public void insert(String orderId, ReservationStatus status) {
+    /** Claim the order id and build its receipt before locking any stock. Items are inserted after the stock check. */
+    public Reservation insertHeader(String orderId, ReservationStatus status, List<LineItem> items) {
         jdbc.sql("""
                         INSERT INTO reservation (order_id, status, created_at, updated_at)
                         VALUES (:id, :status, NOW(3), NOW(3))""")
                 .param("id", orderId).param("status", status.name()).update();
+        // Use MySQL's timestamps. A current read of our own row avoids opening a stale snapshot for a later shortage.
+        return jdbc.sql("SELECT created_at, updated_at FROM reservation WHERE order_id = :id FOR UPDATE")
+                .param("id", orderId)
+                .query((rs, row) -> new Reservation(orderId, status, items,
+                        rs.getTimestamp("created_at").toInstant(), rs.getTimestamp("updated_at").toInstant()))
+                .single();
     }
 
     public void insertItems(String orderId, List<LineItem> items) {
@@ -40,16 +46,18 @@ public class ReservationRepository {
                 .map(ReservationStatus::valueOf);
     }
 
-    public void updateStatus(String orderId, ReservationStatus status) {
+    public Reservation updateStatus(String orderId, ReservationStatus status) {
         jdbc.sql("UPDATE reservation SET status = :status, updated_at = NOW(3) WHERE order_id = :id")
                 .param("id", orderId).param("status", status.name()).update();
+        return find(orderId).orElseThrow();
     }
 
-    public List<LineItem> items(String orderId) {
-        return jdbc.sql("SELECT sku, quantity FROM reservation_item WHERE order_id = :id ORDER BY sku")
+    private List<LineItem> items(String orderId) {
+        List<LineItem> items = jdbc.sql("SELECT sku, quantity FROM reservation_item WHERE order_id = :id")
                 .param("id", orderId)
                 .query((rs, row) -> new LineItem(rs.getString("sku"), rs.getInt("quantity")))
                 .list();
+        return LineItem.inLockOrder(items);
     }
 
     public Optional<Reservation> find(String orderId) {

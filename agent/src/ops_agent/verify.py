@@ -90,9 +90,9 @@ class Verifier:
                             or r.get("key") == c["event_type"]), 0)
                 if got >= int(c["min"]):
                     return {**base, "verdict": MET, "reason": f"{c['event_type']} {got} 次", "evidence": []}
-                if total == 0:
+                if total == 0 or (c.get("wait_for_sample") and got == 0):
                     return {**base, "verdict": INSUFFICIENT, "evidence": [],
-                            "reason": f"窗口内 {c['service']} 没有任何日志，判断不了"}
+                            "reason": f"窗口内没有 {c['service']} 的 {c['event_type']} 成功样本，暂待验证"}
                 return {**base, "verdict": NOT_MET, "evidence": [],
                         "reason": f"{c['event_type']} {got} 次（{c['service']} 共 {total} 行日志）"}
             if c["kind"] == "logs_at_most":

@@ -9,6 +9,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
@@ -19,9 +20,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 /**
- * The flash sale's front door (docs/shop-design.md §16.2). A purchase is one Redis script call: no database access, no
- * lock on the stock row, so the requests that cannot succeed (sold out, already bought) are turned away cheaply, and
- * the accepted ones are placed later, at the pace of the queue's consumers.
+ * The flash sale's front door (docs/shop-design.md §16.2). Redis admits buyers without locking the stock row.
+ * Cache misses and replays can read MySQL. Consumers place accepted orders asynchronously.
  */
 @Service
 public class FlashSaleService {
@@ -29,11 +29,6 @@ public class FlashSaleService {
     private static final Logger log = LoggerFactory.getLogger(FlashSaleService.class);
     private static final Pattern SALE_ID =
             Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
-    /** How long a sale read from MySQL is reused; an id with no sale is remembered for a shorter time. */
-    private static final long FOUND_TTL = Duration.ofSeconds(5).toNanos();
-    private static final long MISSING_TTL = Duration.ofSeconds(1).toNanos();
-    /** Bounds the cache against a stream of made-up sale ids. */
-    private static final int CACHE_LIMIT = 10_000;
 
     /** How a purchase went: queued now, an earlier order of the same buyer, or sold out. */
     public sealed interface Purchase {
@@ -48,16 +43,11 @@ public class FlashSaleService {
         }
     }
 
-    /** A sale as read from MySQL, or null if there is none with that id. */
-    private record Cached(FlashSale sale, long expiresAt) {
-    }
-
     private final FlashSaleRepository sales;
     private final FlashSaleStore store;
     private final OrderService orders;
     private final RedisFailureLog redisFailures;
     private final MeterRegistry registry;
-    private final Map<String, Cached> cache = new ConcurrentHashMap<>();
     private final Set<String> soldOutLogged = ConcurrentHashMap.newKeySet();
 
     public FlashSaleService(FlashSaleRepository sales, FlashSaleStore store, OrderService orders,
@@ -75,7 +65,6 @@ public class FlashSaleService {
         FlashSale sale = new FlashSale(Ids.newId(), sku, stock, now, now.plus(open));
         sales.insert(sale);
         store.load(sale);
-        cache.remove(sale.saleId());
         log.atInfo().addKeyValue(LogEvents.ACTION, "flash_sale_created").addKeyValue("flash_sale_id", sale.saleId())
                 .addKeyValue("sku", sku).addKeyValue("stock", stock).addKeyValue("ends_at", sale.endsAt())
                 .log("Flash sale created");
@@ -109,6 +98,15 @@ public class FlashSaleService {
                 }
                 yield new Purchase.SoldOut();
             }
+            case BUSY -> {
+                count("busy");
+                throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "FLASH_SALE_BUSY",
+                        "The order queue is full. Retry shortly").with("sale_id", saleId);
+            }
+            case UNAVAILABLE -> {
+                count("unavailable");
+                throw unavailable(saleId);
+            }
             case NO_SALE -> {
                 count("not_loaded");
                 log.atError().addKeyValue(LogEvents.ACTION, "flash_sale_not_loaded")
@@ -120,14 +118,20 @@ public class FlashSaleService {
 
     /** The order as its buyer sees it: QUEUED until the queue reaches it, then the order itself. */
     public FlashSaleOrderView order(String saleId, String orderId) {
-        var placed = orders.find(orderId).filter(o -> saleId.equals(o.flashSaleId()));
-        if (placed.isPresent()) {
-            return FlashSaleOrderView.of(placed.get());
-        }
+        return placed(saleId, orderId).or(() -> queued(saleId, orderId))
+                // A cancellation can commit and remove the Redis mapping between the first two reads.
+                .or(() -> placed(saleId, orderId))
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "ORDER_NOT_FOUND",
+                        "No order " + orderId + " in flash sale " + saleId).with("order_id", orderId));
+    }
+
+    private Optional<FlashSaleOrderView> placed(String saleId, String orderId) {
+        return orders.find(orderId).filter(o -> saleId.equals(o.flashSaleId())).map(FlashSaleOrderView::of);
+    }
+
+    private Optional<FlashSaleOrderView> queued(String saleId, String orderId) {
         try {
-            return store.buyerOf(saleId, orderId).map(buyer -> FlashSaleOrderView.queued(orderId, saleId, buyer))
-                    .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "ORDER_NOT_FOUND",
-                            "No order " + orderId + " in flash sale " + saleId).with("order_id", orderId));
+            return store.buyerOf(saleId, orderId).map(buyer -> FlashSaleOrderView.queued(orderId, saleId, buyer));
         } catch (DataAccessException e) {
             redisFailures.failed("find_order", e);
             throw unavailable(saleId);
@@ -158,28 +162,11 @@ public class FlashSaleService {
         }
     }
 
-    /**
-     * The sale from a short-lived local cache: during a sale every request needs it, and it never changes. Misses for
-     * one id are loaded once ({@code compute} holds the others back), and an unknown id is remembered too, so neither
-     * a popular sale nor made-up ids send a query per request to MySQL.
-     */
     private FlashSale sale(String saleId) {
         if (!SALE_ID.matcher(saleId).matches()) {
             throw notFound(saleId);
         }
-        Cached cached = cache.get(saleId);
-        if (cached == null || System.nanoTime() - cached.expiresAt() >= 0) {
-            if (cache.size() > CACHE_LIMIT) {
-                cache.clear();
-            }
-            cached = cache.compute(saleId, (id, old) -> old != null && System.nanoTime() - old.expiresAt() < 0 ? old
-                    : sales.find(id).map(s -> new Cached(s, System.nanoTime() + FOUND_TTL))
-                            .orElseGet(() -> new Cached(null, System.nanoTime() + MISSING_TTL)));
-        }
-        if (cached.sale() == null) {
-            throw notFound(saleId);
-        }
-        return cached.sale();
+        return sales.cached(saleId).orElseThrow(() -> notFound(saleId));
     }
 
     private void count(String result) {

@@ -10,10 +10,12 @@ import org.springframework.validation.annotation.Validated;
 /**
  * Taking accepted flash sale orders from the queue (docs/shop-design.md §16.3): whether this instance consumes at all,
  * how many consumer threads (so at most that many orders are placed at once), how many messages a read takes, and how
- * long a delivered message may stay unacknowledged before another consumer takes it over.
+ * long a delivered message may stay unacknowledged before another consumer takes it over. All producers share
+ * a limit on unread plus unacknowledged orders (zero disables the limit).
  */
 @Validated
 @ConfigurationProperties("shop.flash-sale")
-public record FlashSaleProperties(@DefaultValue("true") boolean consume, @Min(1) @DefaultValue("4") int consumers,
-        @Min(1) @DefaultValue("10") int batch, @NotNull @DefaultValue("30s") Duration claimAfter) {
+public record FlashSaleProperties(@DefaultValue("true") boolean consume, @Min(1) @DefaultValue("14") int consumers,
+        @Min(1) @DefaultValue("2") int batch, @NotNull @DefaultValue("30s") Duration claimAfter,
+        @Min(0) @DefaultValue("256") int maxOutstanding) {
 }

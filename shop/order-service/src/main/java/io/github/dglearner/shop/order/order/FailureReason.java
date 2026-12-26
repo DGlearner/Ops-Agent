@@ -8,6 +8,10 @@ public enum FailureReason {
     INVENTORY_UNAVAILABLE(true),
     /** The charge request never reached the payment service, so no money was taken. */
     PAYMENT_UNAVAILABLE(true),
+    /** A queued order never reached placement before the delivery limit. */
+    QUEUE_EXHAUSTED(true),
+    /** The accepted message cannot be placed, e.g. an existing active purchase by this buyer. */
+    QUEUE_REJECTED(false),
     /** The request placing the order stopped before reserving finished, e.g. the service crashed. */
     ABANDONED(false);
 

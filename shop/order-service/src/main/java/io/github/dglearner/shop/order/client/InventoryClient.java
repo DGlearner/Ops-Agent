@@ -66,6 +66,24 @@ public class InventoryClient {
         }
     }
 
+    /** After a lost response, only the exact reservation still held for this order permits charging. */
+    public boolean isReserved(String orderId, List<OrderLine> lines) {
+        try {
+            return Boolean.TRUE.equals(rest.get().uri("/api/v1/reservations/{orderId}", orderId)
+                    .exchange((request, response) -> {
+                        if (response.getStatusCode().value() != 200) {
+                            return false;
+                        }
+                        JsonNode body = Problems.read(json, response);
+                        return orderId.equals(body.path("order_id").asString())
+                                && "RESERVED".equals(body.path("status").asString())
+                                && body.path("items").equals(json.valueToTree(lines));
+                    }));
+        } catch (ResourceAccessException e) {
+            return false;
+        }
+    }
+
     public SettleResult confirm(String orderId) {
         return settle("/api/v1/reservations/{orderId}/confirm", orderId);
     }

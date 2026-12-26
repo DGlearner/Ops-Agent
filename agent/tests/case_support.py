@@ -204,8 +204,10 @@ class CaseCore(ChatCore):
                      receipt={"summary": f"已启动 {p['name']}" if ok else "读回不是 running",
                               "observed": {"state": self.containers[p["name"]]}})
         elif op == "kill_transaction":
-            if not any(t["trx_id"] == p["trx_id"] for t in self.transactions):
-                r.update(status="blocked", receipt={"summary": f"没有执行：事务 {p['trx_id']} 已经结束"})
+            if not any(t["trx_id"] == p["trx_id"] and t["thread_id"] == p["thread_id"]
+                       and (t.get("blocking") or 0) > 0 and t["state"] != "LOCK WAIT"
+                       for t in self.transactions):
+                r.update(status="blocked", receipt={"summary": f"没有执行：事务 {p['trx_id']} 已结束或未确认阻塞"})
                 self._move(case, "diagnosing")
                 return r
             self.lab_changes.append(f"kill {p['thread_id']}")

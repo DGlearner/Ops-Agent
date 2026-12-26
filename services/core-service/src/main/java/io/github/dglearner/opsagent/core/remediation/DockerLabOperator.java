@@ -26,7 +26,11 @@ class DockerLabOperator implements LabOperator {
     private static final String TRANSACTIONS = """
             SELECT t.trx_id, t.trx_mysql_thread_id, TIMESTAMPDIFF(SECOND, t.trx_started, NOW()), t.trx_state,
                    IF(@@performance_schema = 1, (SELECT COUNT(*) FROM performance_schema.data_lock_waits w
-                    WHERE w.BLOCKING_ENGINE_TRANSACTION_ID = t.trx_id), -1), IFNULL(p.USER, '')
+                    JOIN performance_schema.data_locks waiting ON waiting.ENGINE = w.ENGINE
+                      AND waiting.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
+                    WHERE w.BLOCKING_ENGINE_TRANSACTION_ID = t.trx_id
+                      AND waiting.OBJECT_SCHEMA = 'shop_inventory' AND waiting.OBJECT_NAME = 'stock'), -1),
+                   IFNULL(p.USER, '')
             FROM information_schema.innodb_trx t
             LEFT JOIN information_schema.processlist p ON p.ID = t.trx_mysql_thread_id
             WHERE t.trx_started <= NOW() - INTERVAL %d SECOND

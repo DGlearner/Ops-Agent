@@ -43,7 +43,11 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     ResponseEntity<ProblemDetail> api(ApiException e) {
         ProblemDetail body = problem(e.status(), e.code(), e.getMessage());
         e.properties().forEach(body::setProperty);
-        return ResponseEntity.status(e.status()).body(body);
+        var response = ResponseEntity.status(e.status());
+        if (e.status() == HttpStatus.TOO_MANY_REQUESTS) {
+            response.header(HttpHeaders.RETRY_AFTER, "1");
+        }
+        return response.body(body);
     }
 
     /**

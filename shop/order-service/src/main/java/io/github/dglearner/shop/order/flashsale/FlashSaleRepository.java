@@ -1,6 +1,10 @@
 package io.github.dglearner.shop.order.flashsale;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.Expiry;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
@@ -11,6 +15,10 @@ import org.springframework.stereotype.Repository;
 public class FlashSaleRepository {
 
     private final JdbcClient jdbc;
+    // Only immutable sale metadata, never stock, prices or reconciliation counters.
+    private final Cache<String, Optional<FlashSale>> cache = Caffeine.newBuilder().maximumSize(10_000)
+            .expireAfter(Expiry.creating((String id, Optional<FlashSale> sale) ->
+                    Duration.ofSeconds(sale.isPresent() ? 5 : 1))).build();
 
     public FlashSaleRepository(JdbcClient jdbc) {
         this.jdbc = jdbc;
@@ -23,6 +31,12 @@ public class FlashSaleRepository {
                 .param("id", sale.saleId()).param("sku", sale.sku()).param("stock", sale.stock())
                 .param("starts", Timestamp.from(sale.startsAt())).param("ends", Timestamp.from(sale.endsAt()))
                 .update();
+        cache.invalidate(sale.saleId());
+    }
+
+    /** Coalesce concurrent misses across admission and consumption. Reconciliation reads MySQL directly. */
+    Optional<FlashSale> cached(String saleId) {
+        return cache.get(saleId, this::find);
     }
 
     public Optional<FlashSale> find(String saleId) {

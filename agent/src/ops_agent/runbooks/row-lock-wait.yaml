@@ -15,9 +15,9 @@ look_at:
   - MySQL 里持续很久、阻塞别人的事务（探针）
 remediations:
   - op: kill_transaction
-    params_from: {probe: long_transactions, pick: oldest}
+    params_from: {probe: long_transactions, pick: confirmed_blocker}
     requires:
-      - {probe: long_transactions, nonempty: true, says: "有持续 10 秒以上的事务"}
+      - {probe: long_transactions, nonempty: true, says: "查到长事务，仍需确认库存行锁阻塞关系"}
     title: 结束阻塞的事务
     effect: 锁释放后，等锁的预留请求可以继续，库存服务的连接被放回连接池
     blast_radius: 被结束的事务回滚；它是谁的、在做什么要先看清楚

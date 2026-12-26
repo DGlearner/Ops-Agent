@@ -23,6 +23,32 @@ public final class ShopClient {
         public String orderId() {
             return body.path("order_id").asString();
         }
+
+        boolean flashSaleBusy() {
+            return status == 429 && orderId().isEmpty() && "FLASH_SALE_BUSY".equals(body.path("code").asString());
+        }
+
+        /** HTTP status alone cannot distinguish a valid replay or admission refusal from a broken response. */
+        String saleLabel(String sale, String buyer, String previousOrder) {
+            if (body.has("sale_id") && !sale.equals(body.path("sale_id").asString())) {
+                return "ERROR";
+            }
+            if (!body.has("order_id") && previousOrder == null) {
+                if (flashSaleBusy()) {
+                    return "429 FLASH_SALE_BUSY";
+                }
+                return status == 409 && "SOLD_OUT".equals(body.path("code").asString()) ? "409 SOLD_OUT" : "ERROR";
+            }
+            if (!body.path("order_id").isString() || orderId().isBlank() || !body.has("sale_id")
+                    || !buyer.equals(body.path("user_id").asString()) || !body.path("status").isString()
+                    || body.path("status").asString().isBlank()) {
+                return "ERROR";
+            }
+            if (previousOrder != null) {
+                return status == 200 && previousOrder.equals(orderId()) ? "200 REPLAY" : "ERROR";
+            }
+            return status == 202 && "QUEUED".equals(body.path("status").asString()) ? "202 QUEUED" : "ERROR";
+        }
     }
 
     public record StockRow(String sku, int total, int available, int reserved, int sold) {

@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import httpx
 from fastapi.testclient import TestClient
 
 from case_support import CaseCore
@@ -14,6 +15,7 @@ from ops_agent.chat.actions import ActionConflict, ProposalError, digest
 from ops_agent.chat.agent import ChatAgent
 from ops_agent.chat.memory import ChatStore
 from ops_agent.chat.server import create_app
+from ops_agent.core_api import WriteOutcome
 from ops_agent.verify import Verifier
 
 HANDLE = "下单失败了，帮我处理一下"
@@ -178,17 +180,46 @@ async def test_kill_transaction_takes_its_parameters_from_what_the_probe_saw(cor
     assert done["status"] == "succeeded" and core.lab_changes == ["kill 77"]
 
 
-async def test_without_performance_schema_the_holder_is_the_oldest_not_waiting_and_the_count_stays_unknown(core, store,
-                                                                                                            session):
+async def test_without_performance_schema_no_transaction_is_proposed(core, store, session):
     # What the lab's MySQL really reports: no "blocking", and the longest-lived may be the one held up.
     core.alerts[MYSQL_INCIDENT][1]["samples"][0]["message"] = "Lock wait timeout exceeded; try restarting transaction"
     core.transactions = [{"trx_id": "4210", "thread_id": 76, "age_seconds": 60, "state": "LOCK WAIT", "user": "svc"},
                          {"trx_id": "4211", "thread_id": 77, "age_seconds": 25, "state": "RUNNING", "user": "svc"}]
     events = await collect(agent(core, store).ask(session, HANDLE))
-    [card] = of(events, "action")
-    assert card["params"] == {"trx_id": "4211", "thread_id": 77}
+    assert of(events, "action") == []
+    assert "未确认符合条件的库存行锁阻塞事务" in answer(events)
     probe = next(e for e in of(events, "step") if e["kind"] == "runbook" and e["status"] == "done")
     assert "阻塞数未知" in probe["result"] and "阻塞 0 个" not in probe["result"]
+
+
+@pytest.mark.parametrize("mode", ["cleared", "lost_response", "never_delivered"])
+async def test_row_lock_confirmation_rechecks_and_reconciles(core, store, session, monkeypatch, mode):
+    core.alerts[MYSQL_INCIDENT][1]["samples"][0]["message"] = "Lock wait timeout"
+    core.transactions = [{"trx_id": "4211", "thread_id": 77, "age_seconds": 25,
+                          "state": "RUNNING", "blocking": 3, "user": "inventory_svc"}]
+    chat = agent(core, store)
+    [card] = of(await collect(chat.ask(session, HANDLE)), "action")
+    assert not core.lab_changes
+    if mode == "cleared":
+        core.transactions[0]["blocking"] = 0
+    else:
+        send = chat.desk._writer.remediate
+
+        def timed_out(**kwargs):
+            if mode == "lost_response":
+                send(**kwargs)
+            return WriteOutcome("POST", "/api/v1/remediations", None, 0, error="timeout")
+
+        monkeypatch.setattr(chat.desk._writer, "remediate", timed_out)
+    args = (session, card["action_id"], card["version"], card["payload_digest"])
+    result = await chat.desk.confirm(*args)
+    again = await chat.desk.confirm(*args)
+    assert result == again
+    assert result["status"] == {"cleared": "blocked", "lost_response": "succeeded",
+                                "never_delivered": "unknown"}[mode]
+    assert core.lab_changes == (["kill 77"] if mode == "lost_response" else [])
+    if mode == "never_delivered":
+        assert any("仍存在" in check for check in result["receipt"]["checks"])
 
 
 async def test_nothing_to_end_when_every_long_transaction_is_itself_waiting(core, store, session):
@@ -224,6 +255,7 @@ async def test_a_transaction_waiting_on_a_lock_turns_the_inventory_stopgap_into_
 
     # Long enough now: end that one.
     core.transactions[0]["age_seconds"] = 15
+    core.transactions[0]["blocking"] = 1
     [card] = of(await collect(chat.ask(session, HANDLE)), "action")
     assert card["kind"] == "kill_transaction" and card["params"] == {"trx_id": "4211", "thread_id": 77}
     assert card["runbook"]["id"] == "row-lock-wait"
@@ -236,6 +268,30 @@ async def test_a_probe_that_failed_says_nothing_about_handing_over():
     assert runbooks.deferred(book, [failed], runbooks.load()) is None
     assert runbooks.deferred(book, [empty], runbooks.load()) is None
     assert runbooks.deferred(book, [], runbooks.load()) is None
+
+
+async def test_order_timeout_without_database_probe_does_not_propose_stopgap(core, store, session, monkeypatch):
+    # Correlation uses the dependency as subject even when only the caller emitted alerts.
+    core.incidents[MYSQL_INCIDENT].update(services=["order-service"], subjects=["inventory-service"])
+    for alert in core.alerts[MYSQL_INCIDENT]:
+        alert.update(summary="10 failed calls from order-service to inventory-service within 1m",
+                     rule_id="shop-dependency-call-failures")
+        for sample in alert.get("samples") or []:
+            sample["message"] = "Inventory reservation failed: no response within the read timeout"
+    original = core.handle
+
+    def unavailable(request):
+        if request.url.path == "/api/v1/lab/transactions":
+            return httpx.Response(503, json={"detail": "injected probe failure"})
+        return original(request)
+
+    monkeypatch.setattr(core, "handle", unavailable)
+    events = await collect(agent(core, store).ask(session, HANDLE))
+    assert any(r.url.path == "/api/v1/logs" and r.url.params.get("service") == "inventory-service"
+               for r in core.requests)
+    assert any("正在等锁" in e["result"] and "查不到" in e["result"]
+               for e in of(events, "step") if e.get("result"))
+    assert of(events, "action") == [] and not core.lab_changes
 
 
 async def test_the_page_tells_which_incident_this_is(core, store, session):
@@ -267,6 +323,8 @@ def test_the_verifier_judges_from_alerts_and_logs_and_needs_data_to_pass(core):
     assert verifier.judge(v)[0] == "inconclusive"  # no logs at all: says nothing
     core.log_counts["order-service"] = [{"key": "order_cancelled", "count": 9}]
     assert verifier.judge(v)[0] == "not_recovered"
+    v["criteria"]["checks"][0]["wait_for_sample"] = True
+    assert verifier.judge(v)[0] == "inconclusive"
     core.log_counts["order-service"] = [{"key": "order_paid", "count": 9}]
     assert verifier.judge(v)[0] == "recovered"
     v["criteria"]["checks"].append({"id": "no_new_alerts", "kind": "no_alerts", "services": ["order-service"],

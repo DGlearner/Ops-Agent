@@ -4,7 +4,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.dglearner.shop.common.ShopMySql;
+import io.github.dglearner.shop.inventory.reservation.LineItem;
 import io.github.dglearner.shop.inventory.reservation.Reservation;
+import io.github.dglearner.shop.inventory.reservation.ReservationService;
 import io.github.dglearner.shop.inventory.reservation.ReservationStatus;
 import io.github.dglearner.shop.inventory.stock.Stock;
 import java.net.URI;
@@ -33,6 +35,7 @@ import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
@@ -133,6 +136,25 @@ class InventoryIT {
     }
 
     @Test
+    void initialReceiptAndReplayUseTheSameSkuOrderDespiteDatabaseCollation() throws Exception {
+        String id = newOrder();
+        String lower = "a" + skuA;
+        String upper = "B" + skuB;
+        for (String sku : List.of(lower, upper)) {
+            jdbc.sql("INSERT INTO stock (sku, total, available, updated_at) VALUES (?, 2, 2, NOW(3))")
+                    .param(sku).update();
+        }
+
+        HttpResponse<String> first = reserve(id, item(lower, 1), item(upper, 2));
+        HttpResponse<String> replay = reserve(id, item(upper, 2), item(lower, 1));
+
+        assertThat(first.statusCode()).isEqualTo(201);
+        assertThat(replay.statusCode()).isEqualTo(200);
+        assertThat(json.readValue(replay.body(), Reservation.class))
+                .isEqualTo(json.readValue(first.body(), Reservation.class));
+    }
+
+    @Test
     void shortageOnOneItemReservesNothing() throws Exception {
         String order = newOrder();
 
@@ -167,6 +189,52 @@ class InventoryIT {
 
         assertProblem(reserve(order, item(skuA, 3)), 409, "RESERVATION_RELEASED");
         assertStock(skuA, 10, 10, 0, 0);
+    }
+
+    @Test
+    void hotSkuCommandsReuseTheirItemsAndReturnTheStoredReceipt(@Autowired ReservationService service,
+            @Autowired TransactionTemplate tx) {
+        // A single connection gives per-command SELECT counts independent of other buyers on the server.
+        tx.executeWithoutResult(status -> {
+            for (boolean sell : List.of(true, false)) {
+                String id = newOrder();
+                long before = selects();
+                Reservation reserved = service.reserve(id, List.of(new LineItem(skuA, 1))).reservation();
+                long afterReserve = selects();
+                Reservation settled = (sell ? service.confirm(id) : service.release(id)).reservation();
+                long afterSettle = selects();
+
+                assertThat(afterReserve - before).as("reserve SELECTs").isLessThanOrEqualTo(1);
+                assertThat(afterSettle - afterReserve).as("settle SELECTs").isLessThanOrEqualTo(3);
+                assertThat(reserved.items()).containsExactly(new LineItem(skuA, 1));
+                assertThat(settled.items()).isEqualTo(reserved.items());
+                assertThat(settled.createdAt()).isEqualTo(reserved.createdAt());
+                assertThat(service.find(id)).contains(settled);
+            }
+        });
+    }
+
+    private long selects() {
+        return jdbc.sql("SHOW SESSION STATUS LIKE 'Com_select'").query((rs, n) -> rs.getLong(2)).single();
+    }
+
+    @Test
+    void failedStockMovementRollsBackTheReservationStatus(@Autowired ReservationService service) {
+        for (boolean sell : List.of(true, false)) {
+            String sku = newSku(3);
+            String id = newOrder();
+            Reservation before = service.reserve(id, List.of(new LineItem(sku, 1))).reservation();
+            // Simulate an inconsistent reservation. Moving it now violates stock_non_negative.
+            jdbc.sql("UPDATE stock SET reserved = 0, available = total WHERE sku = ?").param(sku).update();
+            assertThatThrownBy(() -> {
+                if (sell) {
+                    service.confirm(id);
+                } else {
+                    service.release(id);
+                }
+            }).isInstanceOf(DataAccessException.class);
+            assertThat(service.find(id)).contains(before);
+        }
     }
 
     @Test

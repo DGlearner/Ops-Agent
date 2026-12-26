@@ -26,6 +26,7 @@ remediations:
     params: {name: inventory.fast-fail, "on": true, minutes: 10}
     requires:
       - {probe: switches, field: inventory.fast-fail, equals: false, says: "库存的降级开关是关着的"}
+      - {probe: lock_waits, equals: [], says: "数据库探针未查到正在等锁的长事务"}
     title: 打开库存降级（快速失败）
     effect: 订单不再等库存超时，直接取消；这是止血，不是修复：期间的订单都会失败
     blast_radius: 所有新订单在开关打开期间都会被取消
